@@ -17,8 +17,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import dataclasses
+from collections.abc import AsyncIterator
 from typing import Any, Final, Iterator, Sequence
 
 from absl import logging
@@ -338,3 +340,70 @@ class GeminiLanguageModel(base_model.BaseLanguageModel):  # pylint: disable=too-
       for prompt in batch_prompts:
         result = self._process_single_prompt(prompt, config.copy())
         yield [result]  # pylint: disable=duplicate-code
+
+  async def _process_single_prompt_async(
+      self, prompt: str, config: dict
+  ) -> core_types.ScoredOutput:
+    """Process a single prompt asynchronously and return a ScoredOutput."""
+    try:
+      # Apply stored kwargs that weren't already set in config
+      for key, value in self._extra_kwargs.items():
+        if key not in config and value is not None:
+          config[key] = value
+
+      if self.gemini_schema:
+        self._validate_schema_config()
+        config.setdefault('response_mime_type', 'application/json')
+        config.setdefault('response_schema', self.gemini_schema.schema_dict)
+
+      response = await self._client.aio.models.generate_content(
+          model=self.model_id, contents=prompt, config=config
+      )
+
+      return core_types.ScoredOutput(score=1.0, output=response.text)
+
+    except Exception as e:
+      raise exceptions.InferenceRuntimeError(
+          f'Gemini API async error: {str(e)}', original=e
+      ) from e
+
+  async def infer_async(
+      self, batch_prompts: Sequence[str], **kwargs
+  ) -> AsyncIterator[Sequence[core_types.ScoredOutput]]:
+    """Runs async inference on a list of prompts via Gemini's API.
+
+    Args:
+      batch_prompts: A list of string prompts.
+      **kwargs: Additional generation params (temperature, top_p, top_k, etc.)
+
+    Yields:
+      Lists of ScoredOutputs.
+    """
+    merged_kwargs = self.merge_kwargs(kwargs)
+
+    config = {
+        'temperature': merged_kwargs.get('temperature', self.temperature),
+    }
+    for key in ('max_output_tokens', 'top_p', 'top_k'):
+      if key in merged_kwargs:
+        config[key] = merged_kwargs[key]
+
+    handled_keys = {'temperature', 'max_output_tokens', 'top_p', 'top_k'}
+    for key, value in merged_kwargs.items():
+      if (
+          key not in handled_keys
+          and key in _API_CONFIG_KEYS
+          and value is not None
+      ):
+        config[key] = value
+
+    # Create async tasks for all prompts
+    tasks = [
+        self._process_single_prompt_async(prompt, config.copy())
+        for prompt in batch_prompts
+    ]
+
+    # Process as completed for better responsiveness
+    for coro in asyncio.as_completed(tasks):
+      result = await coro
+      yield [result]

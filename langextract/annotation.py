@@ -26,7 +26,7 @@ Usage example:
 from __future__ import annotations
 
 import collections
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 import time
 from typing import DefaultDict
 
@@ -552,6 +552,289 @@ class Annotator:
             **kwargs,
         )
     )
+    assert (
+        len(annotations) == 1
+    ), f"Expected 1 annotation but got {len(annotations)} annotations."
+
+    if debug and annotations[0].extractions:
+      elapsed_time = time.time() - start_time if start_time else None
+      num_extractions = len(annotations[0].extractions)
+      unique_classes = len(
+          set(e.extraction_class for e in annotations[0].extractions)
+      )
+      num_chunks = len(text) // max_char_buffer + (
+          1 if len(text) % max_char_buffer else 0
+      )
+
+      progress.print_extraction_summary(
+          num_extractions,
+          unique_classes,
+          elapsed_time=elapsed_time,
+          chars_processed=len(text),
+          num_chunks=num_chunks,
+      )
+
+    return data.AnnotatedDocument(
+        document_id=annotations[0].document_id,
+        extractions=annotations[0].extractions,
+        text=annotations[0].text,
+    )
+
+  async def annotate_documents_async(
+      self,
+      documents: Iterable[data.Document],
+      resolver: resolver_lib.AbstractResolver | None = None,
+      max_char_buffer: int = 200,
+      batch_length: int = 1,
+      debug: bool = True,
+      extraction_passes: int = 1,
+      show_progress: bool = True,
+      **kwargs,
+  ) -> AsyncIterator[data.AnnotatedDocument]:
+    """Async version of annotate_documents.
+
+    Annotates a sequence of documents with NLP extractions using async inference.
+
+    Args:
+      documents: Documents to annotate. Each document is expected to have a
+        unique document_id.
+      resolver: Resolver to use for extracting information from text.
+      max_char_buffer: Max number of characters that we can run inference on.
+      batch_length: Number of chunks to process in a single batch.
+      debug: Whether to populate debug fields.
+      extraction_passes: Number of sequential extraction attempts.
+      show_progress: Whether to show progress bar. Defaults to True.
+      **kwargs: Additional arguments passed to LanguageModel.infer_async and
+        Resolver.
+
+    Yields:
+      Resolved annotations from input documents.
+
+    Raises:
+      ValueError: If there are no scored outputs during inference.
+    """
+    if resolver is None:
+      resolver = resolver_lib.Resolver(format_type=data.FormatType.YAML)
+
+    # For now, only single-pass async is implemented
+    if extraction_passes > 1:
+      logging.warning(
+          "Multi-pass extraction not yet supported in async mode. "
+          "Falling back to single pass."
+      )
+
+    async for doc in self._annotate_documents_single_pass_async(
+        documents,
+        resolver,
+        max_char_buffer,
+        batch_length,
+        debug,
+        show_progress,
+        **kwargs,
+    ):
+      yield doc
+
+  async def _annotate_documents_single_pass_async(
+      self,
+      documents: Iterable[data.Document],
+      resolver: resolver_lib.AbstractResolver,
+      max_char_buffer: int,
+      batch_length: int,
+      debug: bool,
+      show_progress: bool = True,
+      **kwargs,
+  ) -> AsyncIterator[data.AnnotatedDocument]:
+    """Async single-pass annotation with stable ordering and streaming emission."""
+    doc_order: list[str] = []
+    doc_text_by_id: dict[str, str] = {}
+    per_doc: DefaultDict[str, list[data.Extraction]] = collections.defaultdict(
+        list
+    )
+    next_emit_idx = 0
+
+    def _capture_docs(src: Iterable[data.Document]) -> Iterator[data.Document]:
+      """Captures document order and text lazily as chunks are produced."""
+      for document in src:
+        document_id = document.document_id
+        if document_id in doc_text_by_id:
+          raise exceptions.InvalidDocumentError(
+              f"Duplicate document_id: {document_id}"
+          )
+        doc_order.append(document_id)
+        doc_text_by_id[document_id] = document.text or ""
+        yield document
+
+    def _emit_docs_iter(
+        keep_last_doc: bool,
+    ) -> Iterator[data.AnnotatedDocument]:
+      """Yields documents that are guaranteed complete."""
+      nonlocal next_emit_idx
+      limit = max(0, len(doc_order) - 1) if keep_last_doc else len(doc_order)
+      while next_emit_idx < limit:
+        document_id = doc_order[next_emit_idx]
+        yield data.AnnotatedDocument(
+            document_id=document_id,
+            extractions=per_doc.get(document_id, []),
+            text=doc_text_by_id.get(document_id, ""),
+        )
+        per_doc.pop(document_id, None)
+        doc_text_by_id.pop(document_id, None)
+        next_emit_idx += 1
+
+    chunk_iter = _document_chunk_iterator(
+        _capture_docs(documents), max_char_buffer
+    )
+    batches = chunking.make_batches_of_textchunk(chunk_iter, batch_length)
+
+    model_info = progress.get_model_info(self._language_model)
+    batch_iter = progress.create_extraction_progress_bar(
+        batches, model_info=model_info, disable=not show_progress
+    )
+
+    chars_processed = 0
+
+    try:
+      for batch in batch_iter:
+        if not batch:
+          continue
+
+        prompts = [
+            self._prompt_generator.render(
+                question=text_chunk.chunk_text,
+                additional_context=text_chunk.additional_context,
+            )
+            for text_chunk in batch
+        ]
+
+        if show_progress:
+          current_chars = sum(
+              len(text_chunk.chunk_text) for text_chunk in batch
+          )
+          try:
+            batch_iter.set_description(
+                progress.format_extraction_progress(
+                    model_info,
+                    current_chars=current_chars,
+                    processed_chars=chars_processed,
+                )
+            )
+          except AttributeError:
+            pass
+
+        # Use async inference
+        outputs = []
+        async for output in self._language_model.infer_async(
+            batch_prompts=prompts, **kwargs
+        ):
+          outputs.append(output)
+
+        for text_chunk, scored_outputs in zip(batch, outputs):
+          if not isinstance(scored_outputs, list):
+            scored_outputs = list(scored_outputs)
+          if not scored_outputs:
+            raise exceptions.InferenceOutputError(
+                "No scored outputs from language model."
+            )
+
+          resolved_extractions = resolver.resolve(
+              scored_outputs[0].output, debug=debug, **kwargs
+          )
+
+          token_offset = (
+              text_chunk.token_interval.start_index
+              if text_chunk.token_interval
+              else 0
+          )
+          char_offset = (
+              text_chunk.char_interval.start_pos
+              if text_chunk.char_interval
+              else 0
+          )
+
+          aligned_extractions = resolver.align(
+              resolved_extractions,
+              text_chunk.chunk_text,
+              token_offset,
+              char_offset,
+              **kwargs,
+          )
+
+          for extraction in aligned_extractions:
+            per_doc[text_chunk.document_id].append(extraction)
+
+          if show_progress and text_chunk.char_interval is not None:
+            chars_processed += (
+                text_chunk.char_interval.end_pos
+                - text_chunk.char_interval.start_pos
+            )
+
+        for doc in _emit_docs_iter(keep_last_doc=True):
+          yield doc
+
+    finally:
+      batch_iter.close()
+
+    for doc in _emit_docs_iter(keep_last_doc=False):
+      yield doc
+
+  async def annotate_text_async(
+      self,
+      text: str,
+      resolver: resolver_lib.AbstractResolver | None = None,
+      max_char_buffer: int = 200,
+      batch_length: int = 1,
+      additional_context: str | None = None,
+      debug: bool = True,
+      extraction_passes: int = 1,
+      show_progress: bool = True,
+      **kwargs,
+  ) -> data.AnnotatedDocument:
+    """Async version of annotate_text.
+
+    Annotates text with NLP extractions using async inference.
+
+    Args:
+      text: Source text to annotate.
+      resolver: Resolver to use for extracting information from text.
+      max_char_buffer: Max number of characters that we can run inference on.
+      batch_length: Number of chunks to process in a single batch.
+      additional_context: Additional context to supplement prompt instructions.
+      debug: Whether to populate debug fields.
+      extraction_passes: Number of sequential extraction passes.
+      show_progress: Whether to show progress bar. Defaults to True.
+      **kwargs: Additional arguments for inference and resolver_lib.
+
+    Returns:
+      Resolved annotations from text for document.
+    """
+    if resolver is None:
+      resolver = resolver_lib.Resolver(
+          format_type=data.FormatType.YAML,
+      )
+
+    start_time = time.time() if debug else None
+
+    documents = [
+        data.Document(
+            text=text,
+            document_id=None,
+            additional_context=additional_context,
+        )
+    ]
+
+    annotations = []
+    async for annotation_doc in self.annotate_documents_async(
+        documents,
+        resolver,
+        max_char_buffer,
+        batch_length,
+        debug,
+        extraction_passes,
+        show_progress,
+        **kwargs,
+    ):
+      annotations.append(annotation_doc)
+
     assert (
         len(annotations) == 1
     ), f"Expected 1 annotation but got {len(annotations)} annotations."

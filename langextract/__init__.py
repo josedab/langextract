@@ -26,10 +26,12 @@ from typing import Any, Dict
 
 from langextract import visualization
 from langextract.extraction import extract as extract_func
+from langextract.extraction import extract_async as extract_async_func
 
 __all__ = [
     # Public convenience functions (thin wrappers)
     "extract",
+    "extract_async",
     "visualize",
     # Submodules exposed lazily on attribute access for ergonomics:
     "annotation",
@@ -53,6 +55,11 @@ _CACHE: Dict[str, Any] = {}
 def extract(*args: Any, **kwargs: Any):
   """Top-level API: lx.extract(...)."""
   return extract_func(*args, **kwargs)
+
+
+async def extract_async(*args: Any, **kwargs: Any):
+  """Top-level async API: await lx.extract_async(...)."""
+  return await extract_async_func(*args, **kwargs)
 
 
 def visualize(*args: Any, **kwargs: Any):

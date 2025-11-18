@@ -349,3 +349,278 @@ def extract(
         **alignment_kwargs,
     )
     return list(result)
+
+
+async def extract_async(
+    text_or_documents: typing.Any,
+    prompt_description: str | None = None,
+    examples: typing.Sequence[typing.Any] | None = None,
+    model_id: str = "gemini-2.5-flash",
+    api_key: str | None = None,
+    language_model_type: typing.Type[typing.Any] | None = None,
+    format_type: typing.Any = None,
+    max_char_buffer: int = 1000,
+    temperature: float | None = None,
+    fence_output: bool | None = None,
+    use_schema_constraints: bool = True,
+    batch_length: int = 10,
+    max_workers: int = 10,
+    additional_context: str | None = None,
+    resolver_params: dict | None = None,
+    language_model_params: dict | None = None,
+    debug: bool = False,
+    model_url: str | None = None,
+    extraction_passes: int = 1,
+    config: typing.Any = None,
+    model: typing.Any = None,
+    *,
+    fetch_urls: bool = True,
+    prompt_validation_level: pv.PromptValidationLevel = pv.PromptValidationLevel.WARNING,
+    prompt_validation_strict: bool = False,
+    show_progress: bool = True,
+) -> list[data.AnnotatedDocument] | data.AnnotatedDocument:
+  """Async version of extract() for concurrent processing.
+
+  Extracts structured information from text using async API calls.
+  This enables better resource utilization and integration with async
+  frameworks like FastAPI and aiohttp.
+
+  Args:
+      text_or_documents: The source text to extract information from, a URL to
+        download text from (starting with http:// or https:// when fetch_urls
+        is True), or an iterable of Document objects.
+      prompt_description: Instructions for what to extract from the text.
+      examples: List of ExampleData objects to guide the extraction.
+      api_key: API key for Gemini or other LLM services.
+      model_id: The model ID to use for extraction.
+      language_model_type: [DEPRECATED] The type of language model to use.
+      format_type: The format type for the output (JSON or YAML).
+      max_char_buffer: Max number of characters for inference.
+      temperature: The sampling temperature for generation.
+      fence_output: Whether to expect/generate fenced output.
+      use_schema_constraints: Whether to generate schema constraints.
+      batch_length: Number of text chunks processed per batch.
+      max_workers: Maximum parallel workers for concurrent processing.
+      additional_context: Additional context to be added to the prompt.
+      resolver_params: Parameters for the resolver.
+      language_model_params: Additional parameters for the language model.
+      debug: Whether to enable debug logging.
+      model_url: Endpoint URL for self-hosted or on-prem models.
+      extraction_passes: Number of sequential extraction attempts.
+      config: Model configuration to use for extraction.
+      model: Pre-configured language model to use for extraction.
+      fetch_urls: Whether to automatically download content when the input is
+        a URL string.
+      prompt_validation_level: Controls pre-flight alignment checks.
+      prompt_validation_strict: When True, raises on non-exact matches.
+      show_progress: Whether to show progress bar during extraction.
+
+  Returns:
+      An AnnotatedDocument with the extracted information when input is a
+      string or URL, or an iterable of AnnotatedDocuments when input is an
+      iterable of Documents.
+
+  Raises:
+      ValueError: If examples is None or empty.
+      ValueError: If no API key is provided or found in environment variables.
+      requests.RequestException: If URL download fails.
+      pv.PromptAlignmentError: If validation fails in ERROR mode.
+  """
+  if not examples:
+    raise ValueError(
+        "Examples are required for reliable extraction. Please provide at least"
+        " one ExampleData object with sample extractions."
+    )
+
+  if prompt_validation_level is not pv.PromptValidationLevel.OFF:
+    report = pv.validate_prompt_alignment(
+        examples=examples,
+        aligner=resolver.WordAligner(),
+        policy=pv.AlignmentPolicy(),
+    )
+    pv.handle_alignment_report(
+        report,
+        level=prompt_validation_level,
+        strict_non_exact=prompt_validation_strict,
+    )
+
+  if debug:
+    # pylint: disable=import-outside-toplevel
+    from langextract.core import debug_utils
+
+    debug_utils.configure_debug_logging()
+
+  if format_type is None:
+    format_type = data.FormatType.JSON
+
+  if max_workers is not None and batch_length < max_workers:
+    import warnings
+
+    warnings.warn(
+        f"batch_length ({batch_length}) < max_workers ({max_workers}). "
+        f"Only {batch_length} workers will be used. "
+        "Set batch_length >= max_workers for optimal parallelization.",
+        UserWarning,
+    )
+
+  if (
+      fetch_urls
+      and isinstance(text_or_documents, str)
+      and io.is_url(text_or_documents)
+  ):
+    text_or_documents = io.download_text_from_url(text_or_documents)
+
+  prompt_template = prompting.PromptTemplateStructured(
+      description=prompt_description
+  )
+  prompt_template.examples.extend(examples)
+
+  language_model: base_model.BaseLanguageModel | None = None
+
+  if model:
+    language_model = model
+    if fence_output is not None:
+      language_model.set_fence_output(fence_output)
+    if use_schema_constraints:
+      import warnings
+
+      warnings.warn(
+          "'use_schema_constraints' is ignored when 'model' is provided. "
+          "The model should already be configured with schema constraints.",
+          UserWarning,
+          stacklevel=2,
+      )
+  elif config:
+    if use_schema_constraints:
+      import warnings
+
+      warnings.warn(
+          "With 'config', schema constraints are still applied via examples. "
+          "Or pass explicit schema in config.provider_kwargs.",
+          UserWarning,
+          stacklevel=2,
+      )
+
+    language_model = factory.create_model(
+        config=config,
+        examples=prompt_template.examples if use_schema_constraints else None,
+        use_schema_constraints=use_schema_constraints,
+        fence_output=fence_output,
+    )
+  else:
+    if language_model_type is not None:
+      import warnings
+
+      warnings.warn(
+          "'language_model_type' is deprecated and will be removed in v2.0.0. "
+          "Use model, config, or model_id parameters instead.",
+          FutureWarning,
+          stacklevel=2,
+      )
+
+    base_lm_kwargs: dict[str, typing.Any] = {
+        "api_key": api_key,
+        "format_type": format_type,
+        "temperature": temperature,
+        "model_url": model_url,
+        "base_url": model_url,
+        "max_workers": max_workers,
+    }
+
+    # TODO(v2.0.0): Remove gemini_schema parameter
+    if "gemini_schema" in (language_model_params or {}):
+      import warnings
+
+      warnings.warn(
+          "'gemini_schema' is deprecated. Schema constraints are now "
+          "automatically handled. This parameter will be ignored.",
+          FutureWarning,
+          stacklevel=2,
+      )
+      language_model_params = dict(language_model_params or {})
+      language_model_params.pop("gemini_schema", None)
+
+    base_lm_kwargs.update(language_model_params or {})
+    filtered_kwargs = {k: v for k, v in base_lm_kwargs.items() if v is not None}
+
+    config = factory.ModelConfig(
+        model_id=model_id, provider_kwargs=filtered_kwargs
+    )
+
+    language_model = factory.create_model(
+        config=config,
+        examples=prompt_template.examples if use_schema_constraints else None,
+        use_schema_constraints=use_schema_constraints,
+        fence_output=fence_output,
+    )
+
+  format_handler, remaining_params = fh.FormatHandler.from_resolver_params(
+      resolver_params=resolver_params,
+      base_format_type=format_type,
+      base_use_fences=language_model.requires_fence_output,
+      base_attribute_suffix=data.ATTRIBUTE_SUFFIX,
+      base_use_wrapper=True,
+      base_wrapper_key=data.EXTRACTIONS_KEY,
+  )
+
+  if language_model.schema is not None:
+    language_model.schema.validate_format(format_handler)
+
+  # Pull alignment settings from normalized params
+  alignment_kwargs = {}
+  for key in resolver.ALIGNMENT_PARAM_KEYS:
+    val = remaining_params.pop(key, None)
+    if val is not None:
+      alignment_kwargs[key] = val
+
+  effective_params = {"format_handler": format_handler, **remaining_params}
+
+  try:
+    res = resolver.Resolver(**effective_params)
+  except TypeError as e:
+    msg = str(e)
+    if (
+        "unexpected keyword argument" in msg
+        or "got an unexpected keyword argument" in msg
+    ):
+      raise TypeError(
+          f"Unknown key in resolver_params; check spelling: {e}"
+      ) from e
+    raise
+
+  annotator = annotation.Annotator(
+      language_model=language_model,
+      prompt_template=prompt_template,
+      format_handler=format_handler,
+  )
+
+  if isinstance(text_or_documents, str):
+    result = await annotator.annotate_text_async(
+        text=text_or_documents,
+        resolver=res,
+        max_char_buffer=max_char_buffer,
+        batch_length=batch_length,
+        additional_context=additional_context,
+        debug=debug,
+        extraction_passes=extraction_passes,
+        show_progress=show_progress,
+        max_workers=max_workers,
+        **alignment_kwargs,
+    )
+    return result
+  else:
+    documents = cast(Iterable[data.Document], text_or_documents)
+    result = []
+    async for doc in annotator.annotate_documents_async(
+        documents=documents,
+        resolver=res,
+        max_char_buffer=max_char_buffer,
+        batch_length=batch_length,
+        debug=debug,
+        extraction_passes=extraction_passes,
+        show_progress=show_progress,
+        max_workers=max_workers,
+        **alignment_kwargs,
+    ):
+      result.append(doc)
+    return result

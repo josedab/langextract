@@ -16,7 +16,8 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Iterator, Sequence
+import asyncio
+from collections.abc import AsyncIterator, Iterator, Sequence
 import json
 from typing import Any, Mapping
 
@@ -133,6 +134,52 @@ class BaseLanguageModel(abc.ABC):
     Returns: Batch of Sequence of probable output text outputs, sorted by
       descending score.
     """
+
+  async def infer_async(
+      self, batch_prompts: Sequence[str], **kwargs
+  ) -> AsyncIterator[Sequence[types.ScoredOutput]]:
+    """Async version of language model inference.
+
+    Default implementation wraps the synchronous infer() method using
+    run_in_executor. Providers should override this with native async
+    implementations for better performance.
+
+    Args:
+      batch_prompts: Batch of inputs for inference. Single element list can be
+        used for a single input.
+      **kwargs: Additional arguments for inference, like temperature and
+        max_decode_steps.
+
+    Yields:
+      Batch of Sequence of probable output text outputs, sorted by
+      descending score.
+    """
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(
+        None,
+        lambda: list(self.infer(batch_prompts, **kwargs))
+    )
+    for item in result:
+      yield item
+
+  async def infer_batch_async(
+      self, prompts: Sequence[str], batch_size: int = 32
+  ) -> list[list[types.ScoredOutput]]:
+    """Async batch inference with configurable batch size.
+
+    This is a convenience method that collects all results from infer_async().
+
+    Args:
+      prompts: List of prompts to process.
+      batch_size: Batch size (currently unused, for future optimization).
+
+    Returns:
+      List of lists of ScoredOutput objects.
+    """
+    results = []
+    async for output in self.infer_async(prompts):
+      results.append(list(output))
+    return results
 
   def infer_batch(
       self, prompts: Sequence[str], batch_size: int = 32  # pylint: disable=unused-argument

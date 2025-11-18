@@ -84,11 +84,13 @@ Prerequisites:
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import AsyncIterator
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urljoin
 from urllib.parse import urlparse
 import warnings
 
+import aiohttp
 import requests
 
 # Import from core modules directly
@@ -452,3 +454,196 @@ class OllamaLanguageModel(base_model.BaseLanguageModel):
     else:
       msg = f'Bad status code from Ollama: {response.status_code}'
       raise exceptions.InferenceRuntimeError(msg, provider='Ollama')
+
+  async def _ollama_query_async(
+      self,
+      prompt: str,
+      model: str | None = None,
+      temperature: float | None = None,
+      seed: int | None = None,
+      top_k: int | None = None,
+      top_p: float | None = None,
+      max_output_tokens: int | None = None,
+      structured_output_format: str | None = None,
+      system: str = '',
+      raw: bool = False,
+      model_url: str | None = None,
+      timeout: int | None = None,
+      keep_alive: int | None = None,
+      num_threads: int | None = None,
+      num_ctx: int | None = None,
+      stop: str | list[str] | None = None,
+      **kwargs,
+  ) -> Mapping[str, Any]:
+    """Async version of _ollama_query using aiohttp.
+
+    Sends a prompt to an Ollama model asynchronously and returns the generated
+    response.
+
+    Args:
+      prompt: The text prompt to send to the model.
+      model: The name of the model to use. Defaults to self._model.
+      temperature: Sampling temperature.
+      seed: Seed for reproducible generation.
+      top_k: The top-K parameter for sampling.
+      top_p: The top-P (nucleus) sampling parameter.
+      max_output_tokens: Maximum tokens to generate.
+      structured_output_format: If set to "json" or "yaml", requests structured
+        outputs.
+      system: A system prompt to override any system-level instructions.
+      raw: If True, bypasses any internal prompt templating.
+      model_url: The base URL for the Ollama server.
+      timeout: Timeout (in seconds) for the HTTP request.
+      keep_alive: How long the model remains loaded after generation.
+      num_threads: Number of CPU threads to use.
+      num_ctx: Number of context tokens allowed.
+      stop: Stop sequences to halt generation.
+      **kwargs: Additional parameters passed through.
+
+    Returns:
+      A mapping containing the server's JSON response.
+
+    Raises:
+      InferenceConfigError: If the server returns a 404 (model not found).
+      InferenceRuntimeError: For any other HTTP errors or request exceptions.
+    """
+    model = model or self._model
+    model_url = model_url or self._model_url
+    if structured_output_format is None and self.format_type is not None:
+      structured_output_format = (
+          'json' if self.format_type == core_types.FormatType.JSON else 'yaml'
+      )
+
+    options: dict[str, Any] = {}
+    if keep_alive is not None:
+      options['keep_alive'] = keep_alive
+    else:
+      options['keep_alive'] = _DEFAULT_KEEP_ALIVE
+
+    if seed is not None:
+      options['seed'] = seed
+    if temperature is not None:
+      options['temperature'] = temperature
+    else:
+      options['temperature'] = _DEFAULT_TEMPERATURE
+    if top_k is not None:
+      options['top_k'] = top_k
+    if top_p is not None:
+      options['top_p'] = top_p
+    if num_threads is not None:
+      options['num_thread'] = num_threads
+    if max_output_tokens is not None:
+      options['num_predict'] = max_output_tokens
+    if num_ctx is not None:
+      options['num_ctx'] = num_ctx
+    else:
+      options['num_ctx'] = _DEFAULT_NUM_CTX
+
+    reserved_top_level = {
+        'model',
+        'prompt',
+        'system',
+        'stop',
+        'format',
+        'stream',
+        'raw',
+    }
+    for key, value in kwargs.items():
+      if value is None:
+        continue
+      if key in reserved_top_level:
+        continue
+      if key not in options:
+        options[key] = value
+
+    api_url = urljoin(
+        model_url if model_url.endswith('/') else model_url + '/',
+        'api/generate',
+    )
+
+    payload: dict[str, Any] = {
+        'model': model,
+        'prompt': prompt,
+        'system': system,
+        'stream': False,
+        'raw': raw,
+        'options': options,
+    }
+
+    if structured_output_format is not None:
+      payload['format'] = structured_output_format
+
+    if stop is not None:
+      payload['stop'] = stop
+
+    request_timeout = timeout if timeout is not None else _DEFAULT_TIMEOUT
+
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+    }
+
+    if self._api_key:
+      if self._auth_scheme:
+        headers[self._auth_header] = f'{self._auth_scheme} {self._api_key}'
+      else:
+        headers[self._auth_header] = self._api_key
+
+    try:
+      timeout_obj = aiohttp.ClientTimeout(total=request_timeout)
+      async with aiohttp.ClientSession(timeout=timeout_obj) as session:
+        async with session.post(
+            api_url, headers=headers, json=payload
+        ) as response:
+          if response.status == 200:
+            return await response.json()
+          if response.status == 404:
+            raise exceptions.InferenceConfigError(
+                f"Can't find Ollama {model}. Try: ollama run {model}"
+            )
+          else:
+            msg = f'Bad status code from Ollama: {response.status}'
+            raise exceptions.InferenceRuntimeError(msg, provider='Ollama')
+    except aiohttp.ClientError as e:
+      if isinstance(e, TimeoutError):
+        msg = (
+            f'Ollama Model timed out (timeout={request_timeout},'
+            f' num_threads={num_threads})'
+        )
+        raise exceptions.InferenceRuntimeError(
+            msg, original=e, provider='Ollama'
+        ) from e
+      raise exceptions.InferenceRuntimeError(
+          f'Ollama async request failed: {str(e)}', original=e, provider='Ollama'
+      ) from e
+
+  async def infer_async(
+      self, batch_prompts: Sequence[str], **kwargs
+  ) -> AsyncIterator[Sequence[core_types.ScoredOutput]]:
+    """Runs async inference on a list of prompts via Ollama's API.
+
+    Args:
+      batch_prompts: A list of string prompts.
+      **kwargs: Additional generation params.
+
+    Yields:
+      Lists of ScoredOutputs.
+    """
+    combined_kwargs = self.merge_kwargs(kwargs)
+
+    for prompt in batch_prompts:
+      try:
+        response = await self._ollama_query_async(
+            prompt=prompt,
+            model=self._model,
+            structured_output_format='json'
+            if self.format_type == core_types.FormatType.JSON
+            else 'yaml',
+            model_url=self._model_url,
+            **combined_kwargs,
+        )
+        yield [core_types.ScoredOutput(score=1.0, output=response['response'])]
+      except Exception as e:
+        raise exceptions.InferenceRuntimeError(
+            f'Ollama API async error: {str(e)}', original=e
+        ) from e

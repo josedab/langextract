@@ -17,8 +17,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import dataclasses
+from collections.abc import AsyncIterator
 from typing import Any, Iterator, Sequence
 
 from langextract.core import base_model
@@ -102,8 +104,15 @@ class OpenAILanguageModel(base_model.BaseLanguageModel):
     if not self.api_key:
       raise exceptions.InferenceConfigError('API key not provided.')
 
-    # Initialize the OpenAI client
+    # Initialize the OpenAI client (sync)
     self._client = openai.OpenAI(
+        api_key=self.api_key,
+        base_url=self.base_url,
+        organization=self.organization,
+    )
+
+    # Initialize the async OpenAI client
+    self._async_client = openai.AsyncOpenAI(
         api_key=self.api_key,
         base_url=self.base_url,
         organization=self.organization,
@@ -266,3 +275,115 @@ class OpenAILanguageModel(base_model.BaseLanguageModel):
       for prompt in batch_prompts:
         result = self._process_single_prompt(prompt, config.copy())
         yield [result]  # pylint: disable=duplicate-code
+
+  async def _process_single_prompt_async(
+      self, prompt: str, config: dict
+  ) -> core_types.ScoredOutput:
+    """Process a single prompt asynchronously and return a ScoredOutput."""
+    try:
+      normalized_config = self._normalize_reasoning_params(config)
+
+      system_message = ''
+      if self.format_type == data.FormatType.JSON:
+        system_message = (
+            'You are a helpful assistant that responds in JSON format.'
+        )
+      elif self.format_type == data.FormatType.YAML:
+        system_message = (
+            'You are a helpful assistant that responds in YAML format.'
+        )
+
+      messages = [{'role': 'user', 'content': prompt}]
+      if system_message:
+        messages.insert(0, {'role': 'system', 'content': system_message})
+
+      api_params = {
+          'model': self.model_id,
+          'messages': messages,
+          'n': 1,
+      }
+
+      temp = normalized_config.get('temperature', self.temperature)
+      if temp is not None:
+        api_params['temperature'] = temp
+
+      if self.format_type == data.FormatType.JSON:
+        api_params.setdefault('response_format', {'type': 'json_object'})
+
+      if (v := normalized_config.get('max_output_tokens')) is not None:
+        api_params['max_tokens'] = v
+      if (v := normalized_config.get('top_p')) is not None:
+        api_params['top_p'] = v
+      for key in [
+          'frequency_penalty',
+          'presence_penalty',
+          'seed',
+          'stop',
+          'logprobs',
+          'top_logprobs',
+          'reasoning',
+          'response_format',
+      ]:
+        if (v := normalized_config.get(key)) is not None:
+          api_params[key] = v
+
+      response = await self._async_client.chat.completions.create(**api_params)
+
+      # Extract the response text using the v1.x response format
+      output_text = response.choices[0].message.content
+
+      return core_types.ScoredOutput(score=1.0, output=output_text)
+
+    except Exception as e:
+      raise exceptions.InferenceRuntimeError(
+          f'OpenAI API async error: {str(e)}', original=e
+      ) from e
+
+  async def infer_async(
+      self, batch_prompts: Sequence[str], **kwargs
+  ) -> AsyncIterator[Sequence[core_types.ScoredOutput]]:
+    """Runs async inference on a list of prompts via OpenAI's API.
+
+    Args:
+      batch_prompts: A list of string prompts.
+      **kwargs: Additional generation params (temperature, top_p, etc.)
+
+    Yields:
+      Lists of ScoredOutputs.
+    """
+    merged_kwargs = self.merge_kwargs(kwargs)
+
+    config = {}
+
+    temp = merged_kwargs.get('temperature', self.temperature)
+    if temp is not None:
+      config['temperature'] = temp
+    if 'max_output_tokens' in merged_kwargs:
+      config['max_output_tokens'] = merged_kwargs['max_output_tokens']
+    if 'top_p' in merged_kwargs:
+      config['top_p'] = merged_kwargs['top_p']
+
+    for key in [
+        'frequency_penalty',
+        'presence_penalty',
+        'seed',
+        'stop',
+        'logprobs',
+        'top_logprobs',
+        'reasoning_effort',
+        'reasoning',
+        'response_format',
+    ]:
+      if key in merged_kwargs:
+        config[key] = merged_kwargs[key]
+
+    # Create async tasks for all prompts
+    tasks = [
+        self._process_single_prompt_async(prompt, config.copy())
+        for prompt in batch_prompts
+    ]
+
+    # Process as completed for better responsiveness
+    for coro in asyncio.as_completed(tasks):
+      result = await coro
+      yield [result]
