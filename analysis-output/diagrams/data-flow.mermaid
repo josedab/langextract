@@ -1,0 +1,56 @@
+%% LangExtract Data Flow Diagram
+%% Commit: 5c780e429eb70970d9c093707d4fb439e96cdbbf
+
+sequenceDiagram
+    participant User
+    participant Extract as extract()
+    participant Factory as Factory
+    participant Router as Router
+    participant Provider as Provider
+    participant Annotator as Annotator
+    participant Chunker as ChunkIterator
+    participant Prompter as Prompter
+    participant Model as LLM API
+    participant Resolver as Resolver
+
+    User->>Extract: text, prompt, examples
+
+    Note over Extract: Document Preparation
+    Extract->>Extract: Normalize to Document[]
+
+    Note over Extract,Factory: Model Creation
+    Extract->>Factory: model_id, api_key
+    Factory->>Router: resolve(model_id)
+    Router-->>Factory: ProviderClass
+    Factory-->>Extract: model instance
+
+    Note over Extract,Annotator: Pipeline Setup
+    Extract->>Annotator: model, prompt_template
+
+    Note over Annotator,Model: Extraction Loop
+    loop For each document
+        Annotator->>Chunker: document
+        Chunker-->>Annotator: TextChunk[]
+
+        loop For each chunk
+            Annotator->>Prompter: chunk.text
+            Prompter-->>Annotator: prompt_string
+
+            Annotator->>Provider: infer([prompt])
+            Provider->>Model: API call
+            Model-->>Provider: response
+            Provider-->>Annotator: ScoredOutput[]
+
+            Annotator->>Resolver: output, chunk
+            Note over Resolver: Parse JSON/YAML
+            Note over Resolver: Align to source
+            Resolver-->>Annotator: Extraction[]
+        end
+
+        Annotator->>Annotator: Merge extractions
+    end
+
+    Annotator-->>Extract: AnnotatedDocument[]
+    Extract-->>User: result
+
+    Note over User: Result contains:<br/>- Document<br/>- Extraction[] with positions<br/>- Metadata

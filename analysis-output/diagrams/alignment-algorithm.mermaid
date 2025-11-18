@@ -1,0 +1,40 @@
+%% LangExtract Alignment Algorithm
+%% Commit: 5c780e429eb70970d9c093707d4fb439e96cdbbf
+
+flowchart TD
+    A[LLM Output:<br/>'Metformin 500mg'] --> B[Parse JSON/YAML]
+
+    B --> C[Create Extraction object]
+    C --> D{Exact match in source?}
+
+    D -->|Yes| E[Set char_interval<br/>status: EXACT]
+    D -->|No| F{Case-insensitive match?}
+
+    F -->|Yes| G[Set char_interval<br/>status: FUZZY]
+    F -->|No| H[Fuzzy search]
+
+    H --> I[Sliding window]
+    I --> J[SequenceMatcher]
+    J --> K{Score >= 0.75?}
+
+    K -->|Yes| L[Set char_interval<br/>status: FUZZY]
+    K -->|No| M[status: NOT_FOUND]
+
+    E --> N[Return Extraction]
+    G --> N
+    L --> N
+    M --> N
+
+    N --> O[Add char_offset<br/>from chunk position]
+    O --> P[Final Extraction with<br/>global document position]
+
+    subgraph "Source Text"
+        S1["Patient takes <mark>Metformin 500mg</mark> daily for diabetes"]
+    end
+
+    subgraph "Result"
+        R1["extraction_text: 'Metformin 500mg'<br/>char_interval: (14, 29)<br/>alignment_status: EXACT"]
+    end
+
+    style S1 fill:#fff3e0
+    style R1 fill:#e8f5e9

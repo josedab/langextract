@@ -1,0 +1,39 @@
+%% LangExtract Provider Resolution Flow
+%% Commit: 5c780e429eb70970d9c093707d4fb439e96cdbbf
+
+flowchart TD
+    A[model_id: 'gemini-2.5-flash'] --> B{Router.resolve}
+
+    B --> C[Load Built-in Providers]
+    C --> C1[load_builtins_once]
+    C1 --> C2[Register Gemini patterns]
+    C1 --> C3[Register OpenAI patterns]
+    C1 --> C4[Register Ollama patterns]
+
+    B --> D[Load Plugin Providers]
+    D --> D1[load_plugins_once]
+    D1 --> D2[Discover entry points]
+    D2 --> D3[langextract.providers group]
+    D3 --> D4[Register custom providers]
+
+    B --> E[Pattern Matching]
+    E --> E1[Sort by priority desc]
+    E1 --> E2{Match patterns}
+
+    E2 -->|'^gemini'| F1[GeminiLanguageModel]
+    E2 -->|'^gpt-4'| F2[OpenAILanguageModel]
+    E2 -->|'^llama'| F3[OllamaLanguageModel]
+    E2 -->|No match| F4[ValueError]
+
+    F1 --> G[Provider Class]
+    F2 --> G
+    F3 --> G
+
+    G --> H[Factory.create_model]
+    H --> I[Inject env defaults]
+    I --> J[Apply schema if requested]
+    J --> K[Return model instance]
+
+    style A fill:#e3f2fd
+    style K fill:#c8e6c9
+    style F4 fill:#ffcdd2

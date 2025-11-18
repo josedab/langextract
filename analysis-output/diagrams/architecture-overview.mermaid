@@ -1,0 +1,81 @@
+%% LangExtract Architecture Overview
+%% Commit: 5c780e429eb70970d9c093707d4fb439e96cdbbf
+
+graph TB
+    subgraph "User Interface"
+        UI1["extract()"]
+        UI2["visualize()"]
+        UI3["io.save/load"]
+    end
+
+    subgraph "Orchestration Layer"
+        ORC["Annotator<br/>(annotation.py)"]
+    end
+
+    subgraph "Processing Layer"
+        PL1["Prompting<br/>(prompting.py)"]
+        PL2["Chunking<br/>(chunking.py)"]
+        PL3["Resolution<br/>(resolver.py)"]
+        PL4["Validation<br/>(prompt_validation.py)"]
+    end
+
+    subgraph "Model Layer"
+        ML1["Factory<br/>(factory.py)"]
+        ML2["Router<br/>(router.py)"]
+        ML3["Plugins<br/>(plugins.py)"]
+    end
+
+    subgraph "Provider Layer"
+        PR1["Gemini<br/>(gemini.py)"]
+        PR2["OpenAI<br/>(openai.py)"]
+        PR3["Ollama<br/>(ollama.py)"]
+        PR4["Batch API<br/>(gemini_batch.py)"]
+    end
+
+    subgraph "Core Layer"
+        CL1["BaseLanguageModel<br/>(base_model.py)"]
+        CL2["Data Structures<br/>(data.py)"]
+        CL3["Schema<br/>(schema.py)"]
+        CL4["Format Handler<br/>(format_handler.py)"]
+        CL5["Tokenizer<br/>(tokenizer.py)"]
+    end
+
+    UI1 --> ORC
+    UI1 --> ML1
+    UI2 --> CL2
+
+    ORC --> PL1
+    ORC --> PL2
+    ORC --> PL3
+
+    ML1 --> ML2
+    ML1 --> ML3
+    ML2 --> PR1
+    ML2 --> PR2
+    ML2 --> PR3
+
+    PR1 --> CL1
+    PR1 --> PR4
+    PR2 --> CL1
+    PR3 --> CL1
+
+    PL3 --> CL4
+    PL3 --> CL5
+    PL2 --> CL5
+
+    CL1 --> CL2
+    CL1 --> CL3
+
+    classDef api fill:#e1f5fe
+    classDef orchestration fill:#f3e5f5
+    classDef processing fill:#fff3e0
+    classDef model fill:#e8f5e9
+    classDef provider fill:#fce4ec
+    classDef core fill:#f5f5f5
+
+    class UI1,UI2,UI3 api
+    class ORC orchestration
+    class PL1,PL2,PL3,PL4 processing
+    class ML1,ML2,ML3 model
+    class PR1,PR2,PR3,PR4 provider
+    class CL1,CL2,CL3,CL4,CL5 core
