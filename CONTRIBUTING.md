@@ -102,17 +102,57 @@ pytest tests
 
 For full testing across Python versions:
 ```bash
-tox  # runs pylint + pytest on Python 3.10 and 3.11
+tox  # runs pylint + pytest on Python 3.10, 3.11, and 3.12
 ```
 
-### 5. Adding Custom Model Providers
+### 5. Code Coverage
+
+We maintain a minimum code coverage threshold of 80%. All contributions should maintain or improve coverage.
+
+#### Running Tests with Coverage
+
+```bash
+# Run tests with coverage report
+pytest tests/ --cov=langextract --cov-report=term-missing -m "not live_api"
+
+# Generate HTML coverage report
+pytest tests/ --cov=langextract --cov-report=html -m "not live_api"
+
+# Open HTML report in browser
+open coverage_html/index.html  # macOS
+xdg-open coverage_html/index.html  # Linux
+
+# Check specific module coverage
+pytest tests/resolver_test.py --cov=langextract.resolver
+```
+
+#### Coverage Guidelines
+
+- **Minimum threshold**: 80% overall coverage
+- **New code**: Should include tests for new functionality
+- **Coverage targets by module type**:
+  - Core modules: 90%+
+  - Providers: 85%+
+  - Visualization: 70%+ (UI-heavy code)
+
+#### Using tox for Coverage
+
+```bash
+# Run tests with coverage (default in tox)
+tox -e py311
+
+# Generate standalone coverage reports
+tox -e coverage-report
+```
+
+### 6. Adding Custom Model Providers
 
 If you want to add support for a new LLM provider, please refer to the [Provider System Documentation](langextract/providers/README.md). The recommended approach is to create an external plugin package rather than modifying the core library. This allows for:
 - Independent versioning and releases
 - Faster iteration without core review cycles
 - Custom dependencies without affecting core users
 
-### 6. Submit Your Pull Request
+### 7. Submit Your Pull Request
 
 All submissions, including submissions by project members, require review. We
 use [GitHub pull requests](https://docs.github.com/articles/about-pull-requests)

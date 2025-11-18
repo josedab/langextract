@@ -114,6 +114,15 @@ jobs:
           # Format check is handled by separate job for better isolation
           tox -e py${PY_VERSION},lint-src,lint-tests
 
+      - name: Upload coverage to Codecov
+        if: matrix.python-version == '3.11'
+        uses: codecov/codecov-action@v4
+        with:
+          file: coverage.xml
+          flags: unittests
+          name: codecov-${{ matrix.python-version }}
+          fail_ci_if_error: false
+
   live-api-tests:
     needs: test
     runs-on: ubuntu-latest

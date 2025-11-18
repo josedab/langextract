@@ -68,6 +68,8 @@ dev = [
 ]
 test = [
     "pytest>=7.4.0",
+    "pytest-cov>=4.0.0",
+    "coverage[toml]>=7.0.0",
     "tomli>=2.0.0"
 ]
 notebook = [
@@ -157,3 +159,29 @@ forbidden_modules = [
   "langextract.prompting",
   "langextract.resolver",
 ]
+
+[tool.coverage.run]
+source = ["langextract"]
+branch = true
+omit = [
+    "langextract/_compat/*",
+    "langextract/*/schemas/*",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise NotImplementedError",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+]
+show_missing = true
+skip_covered = false
+fail_under = 80
+
+[tool.coverage.html]
+directory = "coverage_html"
+
+[tool.coverage.xml]
+output = "coverage.xml"

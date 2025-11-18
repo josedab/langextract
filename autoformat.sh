@@ -121,5 +121,7 @@ echo
 echo "All formatting complete!"
 echo
 echo "Next steps:"
-echo "  - Run: pylint --rcfile=${SCRIPT_DIR}/.pylintrc $TARGETS"
+echo "  - Run linting: pylint --rcfile=${SCRIPT_DIR}/.pylintrc $TARGETS"
+echo "  - Run tests with coverage: pytest tests/ --cov=langextract --cov-report=term-missing -m 'not live_api'"
+echo "  - Generate HTML report: pytest tests/ --cov=langextract --cov-report=html -m 'not live_api'"
 echo "  - Commit your changes"
