@@ -23,6 +23,7 @@ from __future__ import annotations
 import abc
 import collections
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import functools
 import itertools
@@ -31,6 +32,7 @@ from typing import Final
 
 from absl import logging
 
+from langextract.alignment import index as alignment_index
 from langextract.core import data
 from langextract.core import exceptions
 from langextract.core import format_handler as fh
@@ -482,11 +484,306 @@ class Resolver(AbstractResolver):
 class WordAligner:
   """Aligns words between two sequences of tokens using Python's difflib."""
 
-  def __init__(self):
-    """Initialize the WordAligner with difflib SequenceMatcher."""
+  def __init__(self, use_index_optimization: bool = True):
+    """Initialize the WordAligner with difflib SequenceMatcher.
+
+    Args:
+      use_index_optimization: Whether to use index-based optimization for
+        large documents. Defaults to True.
+    """
     self.matcher = difflib.SequenceMatcher(autojunk=False)
     self.source_tokens: Sequence[str] | None = None
     self.extraction_tokens: Sequence[str] | None = None
+    self._use_index_optimization = use_index_optimization
+    self._text_index: alignment_index.TextIndex | None = None
+    self._source_text_cache: str | None = None
+
+  def _build_index(self, source_text: str) -> None:
+    """Build search indices for text.
+
+    Args:
+      source_text: The text to index.
+    """
+    if self._source_text_cache != source_text:
+      self._text_index = alignment_index.TextIndex(source_text, ngram_size=3)
+      self._source_text_cache = source_text
+
+  def _align_single_with_index(
+      self,
+      extraction: data.Extraction,
+      source_text: str,
+      tokenized_text: tokenizer.TokenizedText,
+      token_offset: int,
+      char_offset: int,
+      fuzzy_alignment_threshold: float = _FUZZY_ALIGNMENT_MIN_THRESHOLD,
+  ) -> data.Extraction | None:
+    """Align single extraction using index-based optimization.
+
+    This method uses character-level indices for fast exact and fuzzy matching
+    before falling back to token-based alignment.
+
+    Args:
+      extraction: The extraction to align.
+      source_text: The source text to search in.
+      tokenized_text: The tokenized source text.
+      token_offset: The token offset of the current chunk.
+      char_offset: The character offset of the current chunk.
+      fuzzy_alignment_threshold: The minimum ratio for a fuzzy match.
+
+    Returns:
+      The aligned extraction if successful, None otherwise.
+    """
+    if self._text_index is None:
+      return None
+
+    text = extraction.extraction_text
+    source_tokens = list(_tokenize_with_lowercase(source_text))
+
+    # 1. Try exact match first (O(n+m) using suffix array)
+    positions = self._text_index.find_exact(text)
+    if positions:
+      pos = positions[0]  # First occurrence
+      # Find token indices for this character position
+      token_indices = self._char_pos_to_token_indices(
+          tokenized_text, pos, pos + len(text)
+      )
+      if token_indices:
+        start_tok, end_tok = token_indices
+        extraction.token_interval = tokenizer.TokenInterval(
+            start_index=start_tok + token_offset,
+            end_index=end_tok + token_offset,
+        )
+        extraction.char_interval = data.CharInterval(
+            start_pos=char_offset + pos,
+            end_pos=char_offset + pos + len(text),
+        )
+        extraction.alignment_status = data.AlignmentStatus.MATCH_EXACT
+        return extraction
+
+    # 2. Try case-insensitive exact match
+    positions = self._text_index.find_exact_case_insensitive(text)
+    for pos in positions:
+      if source_text[pos:pos + len(text)].lower() == text.lower():
+        token_indices = self._char_pos_to_token_indices(
+            tokenized_text, pos, pos + len(text)
+        )
+        if token_indices:
+          start_tok, end_tok = token_indices
+          extraction.token_interval = tokenizer.TokenInterval(
+              start_index=start_tok + token_offset,
+              end_index=end_tok + token_offset,
+          )
+          extraction.char_interval = data.CharInterval(
+              start_pos=char_offset + pos,
+              end_pos=char_offset + pos + len(text),
+          )
+          extraction.alignment_status = data.AlignmentStatus.MATCH_EXACT
+          return extraction
+
+    # 3. Try fuzzy match using n-gram candidates
+    candidates = self._text_index.find_fuzzy_candidates(text, threshold=0.3)
+    if candidates:
+      best_match = self._fuzzy_match_at_candidates(
+          text, source_text, candidates, tokenized_text,
+          token_offset, char_offset, fuzzy_alignment_threshold
+      )
+      if best_match:
+        return best_match
+
+    return None
+
+  def _char_pos_to_token_indices(
+      self,
+      tokenized_text: tokenizer.TokenizedText,
+      char_start: int,
+      char_end: int,
+  ) -> tuple[int, int] | None:
+    """Convert character positions to token indices.
+
+    Args:
+      tokenized_text: The tokenized text.
+      char_start: Starting character position.
+      char_end: Ending character position.
+
+    Returns:
+      Tuple of (start_token_index, end_token_index) or None if not found.
+    """
+    start_tok = None
+    end_tok = None
+
+    for i, token in enumerate(tokenized_text.tokens):
+      tok_start = token.char_interval.start_pos
+      tok_end = token.char_interval.end_pos
+
+      # Find first token that overlaps with char_start
+      if start_tok is None and tok_end > char_start:
+        start_tok = i
+
+      # Find last token that overlaps with char_end
+      if tok_start < char_end:
+        end_tok = i + 1
+
+    if start_tok is not None and end_tok is not None:
+      return (start_tok, end_tok)
+    return None
+
+  def _fuzzy_match_at_candidates(
+      self,
+      pattern: str,
+      text: str,
+      candidates: list[int],
+      tokenized_text: tokenizer.TokenizedText,
+      token_offset: int,
+      char_offset: int,
+      fuzzy_alignment_threshold: float,
+  ) -> data.Extraction | None:
+    """Perform fuzzy matching at candidate positions.
+
+    Args:
+      pattern: The pattern to match.
+      text: The source text.
+      candidates: List of candidate character positions.
+      tokenized_text: The tokenized source text.
+      token_offset: The token offset of the current chunk.
+      char_offset: The character offset of the current chunk.
+      fuzzy_alignment_threshold: The minimum ratio for a fuzzy match.
+
+    Returns:
+      Aligned extraction if a good match is found, None otherwise.
+    """
+    best_score = 0.0
+    best_pos = None
+    best_window_len = None
+
+    pattern_lower = pattern.lower()
+
+    for pos in candidates:
+      # Check various window sizes around the candidate
+      for window_len in range(len(pattern), len(pattern) + 20):
+        if pos + window_len > len(text):
+          break
+
+        window = text[pos:pos + window_len]
+        score = difflib.SequenceMatcher(
+            None, pattern_lower, window.lower()
+        ).ratio()
+
+        if score > best_score:
+          best_score = score
+          best_pos = pos
+          best_window_len = window_len
+
+    if best_pos is not None and best_score >= fuzzy_alignment_threshold:
+      token_indices = self._char_pos_to_token_indices(
+          tokenized_text, best_pos, best_pos + best_window_len
+      )
+      if token_indices:
+        start_tok, end_tok = token_indices
+        extraction = data.Extraction(
+            extraction_class="",  # Will be overwritten
+            extraction_text=pattern,
+            token_interval=tokenizer.TokenInterval(
+                start_index=start_tok + token_offset,
+                end_index=end_tok + token_offset,
+            ),
+            char_interval=data.CharInterval(
+                start_pos=char_offset + best_pos,
+                end_pos=char_offset + best_pos + best_window_len,
+            ),
+            alignment_status=data.AlignmentStatus.MATCH_FUZZY,
+        )
+        return extraction
+
+    return None
+
+  def align_extractions_parallel(
+      self,
+      extraction_groups: Sequence[Sequence[data.Extraction]],
+      source_text: str,
+      token_offset: int = 0,
+      char_offset: int = 0,
+      delim: str = "\u241F",
+      enable_fuzzy_alignment: bool = True,
+      fuzzy_alignment_threshold: float = _FUZZY_ALIGNMENT_MIN_THRESHOLD,
+      accept_match_lesser: bool = True,
+      max_workers: int = 4,
+  ) -> Sequence[Sequence[data.Extraction]]:
+    """Align extractions in parallel using ThreadPoolExecutor.
+
+    This is a parallel version of align_extractions for improved performance
+    on large documents with many extractions.
+
+    Args:
+      extraction_groups: A sequence of extraction groups to align.
+      source_text: The source text to align against.
+      token_offset: The token offset of the current chunk.
+      char_offset: The character offset of the current chunk.
+      delim: Token used to separate multi-token extractions.
+      enable_fuzzy_alignment: Whether to use fuzzy alignment fallback.
+      fuzzy_alignment_threshold: Minimum overlap ratio for fuzzy alignment.
+      accept_match_lesser: Whether to accept partial exact matches.
+      max_workers: Maximum number of parallel workers.
+
+    Returns:
+      Aligned extraction groups.
+    """
+    if not extraction_groups:
+      return []
+
+    # Build index once for all extractions
+    if self._use_index_optimization:
+      self._build_index(source_text)
+
+    # Flatten extractions for parallel processing
+    all_extractions = list(itertools.chain(*extraction_groups))
+    if not all_extractions:
+      return [[] for _ in extraction_groups]
+
+    tokenized_text = tokenizer.tokenize(source_text)
+    source_tokens = list(_tokenize_with_lowercase(source_text))
+
+    def align_single(extraction: data.Extraction) -> data.Extraction:
+      """Align a single extraction."""
+      if self._use_index_optimization and self._text_index is not None:
+        result = self._align_single_with_index(
+            extraction,
+            source_text,
+            tokenized_text,
+            token_offset,
+            char_offset,
+            fuzzy_alignment_threshold,
+        )
+        if result:
+          return result
+
+      # Fall back to fuzzy alignment if index-based didn't work
+      if enable_fuzzy_alignment:
+        result = self._fuzzy_align_extraction(
+            extraction,
+            source_tokens,
+            tokenized_text,
+            token_offset,
+            char_offset,
+            fuzzy_alignment_threshold,
+        )
+        if result:
+          return result
+
+      return extraction
+
+    # Process in parallel
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+      aligned = list(executor.map(align_single, all_extractions))
+
+    # Reconstruct groups
+    result_groups: list[list[data.Extraction]] = [[] for _ in extraction_groups]
+    idx = 0
+    for group_idx, group in enumerate(extraction_groups):
+      for _ in group:
+        result_groups[group_idx].append(aligned[idx])
+        idx += 1
+
+    return result_groups
 
   def _set_seqs(
       self,
@@ -663,6 +960,8 @@ class WordAligner:
       enable_fuzzy_alignment: bool = True,
       fuzzy_alignment_threshold: float = _FUZZY_ALIGNMENT_MIN_THRESHOLD,
       accept_match_lesser: bool = True,
+      use_parallel: bool = False,
+      max_workers: int = 4,
   ) -> Sequence[Sequence[data.Extraction]]:
     """Aligns extractions with their positions in the source text.
 
@@ -689,11 +988,30 @@ class WordAligner:
         (0-1).
       accept_match_lesser: Whether to accept partial exact matches (MATCH_LESSER
         status).
+      use_parallel: Whether to use parallel processing for alignment.
+      max_workers: Maximum number of parallel workers when use_parallel is True.
 
     Returns:
       A sequence of extractions aligned with the source text, including token
       intervals.
     """
+    # Use parallel alignment if requested
+    if use_parallel:
+      return self.align_extractions_parallel(
+          extraction_groups,
+          source_text,
+          token_offset,
+          char_offset,
+          delim,
+          enable_fuzzy_alignment,
+          fuzzy_alignment_threshold,
+          accept_match_lesser,
+          max_workers,
+      )
+
+    # Build index for optimization if enabled
+    if self._use_index_optimization:
+      self._build_index(source_text)
     logging.debug(
         "WordAligner: Starting alignment of extractions with the source text."
         " Extraction groups to align: %s",
