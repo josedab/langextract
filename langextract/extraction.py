@@ -22,6 +22,7 @@ from typing import cast
 import warnings
 
 from langextract import annotation
+from langextract import cache as cache_lib
 from langextract import factory
 from langextract import io
 from langextract import prompt_validation as pv
@@ -54,6 +55,7 @@ def extract(
     extraction_passes: int = 1,
     config: typing.Any = None,
     model: typing.Any = None,
+    cache: cache_lib.CacheBackend | None = None,
     *,
     fetch_urls: bool = True,
     prompt_validation_level: pv.PromptValidationLevel = pv.PromptValidationLevel.WARNING,
@@ -141,6 +143,11 @@ def extract(
         and config are provided, model takes precedence.
       model: Pre-configured language model to use for extraction. Takes
         precedence over all other parameters including config.
+      cache: Optional cache backend for caching LLM responses. When provided,
+        responses are cached based on prompt, model_id, temperature, and schema.
+        Use InMemoryCache for development/testing or DiskCache for persistence
+        across runs. This can significantly reduce API costs for repeated
+        extractions with identical inputs.
       fetch_urls: Whether to automatically download content when the input is a
         URL string. When True (default), strings starting with http:// or
         https:// are fetched. When False, all strings are treated as literal
@@ -319,6 +326,7 @@ def extract(
       language_model=language_model,
       prompt_template=prompt_template,
       format_handler=format_handler,
+      cache=cache,
   )
 
   if isinstance(text_or_documents, str):

@@ -32,6 +32,7 @@ from typing import DefaultDict
 
 from absl import logging
 
+from langextract import cache as cache_lib
 from langextract import chunking
 from langextract import progress
 from langextract import prompting
@@ -40,6 +41,7 @@ from langextract.core import base_model
 from langextract.core import data
 from langextract.core import exceptions
 from langextract.core import format_handler as fh
+from langextract.core import types
 
 
 def _merge_non_overlapping_extractions(
@@ -164,6 +166,7 @@ class Annotator:
       attribute_suffix: str = data.ATTRIBUTE_SUFFIX,
       fence_output: bool = False,
       format_handler: fh.FormatHandler | None = None,
+      cache: cache_lib.CacheBackend | None = None,
   ):
     """Initializes Annotator.
 
@@ -178,8 +181,10 @@ class Annotator:
         the resolver expects it. When False, raw JSON/YAML is expected.
         Defaults to False. If format_handler is provided, it takes precedence.
       format_handler: Optional FormatHandler for managing format-specific logic.
+      cache: Optional cache backend for caching LLM responses.
     """
     self._language_model = language_model
+    self._cache = cache
 
     if format_handler is None:
       format_handler = fh.FormatHandler(
@@ -198,6 +203,119 @@ class Annotator:
     logging.debug(
         "Annotator initialized with format_handler: %s", format_handler
     )
+    if cache:
+      logging.debug("Annotator initialized with caching enabled")
+
+  def _get_model_id(self) -> str:
+    """Get the model ID from the language model.
+
+    Returns:
+        The model ID string, or 'unknown' if not available.
+    """
+    return getattr(self._language_model, 'model_id', 'unknown')
+
+  def _get_schema_hash(self) -> str | None:
+    """Get a hash of the schema constraints if available.
+
+    Returns:
+        SHA-256 hash of the schema constraints, or None if no schema.
+    """
+    schema = self._language_model.schema
+    if schema is None:
+      return None
+    # Create a hash from schema representation
+    import hashlib
+    schema_repr = str(schema)
+    return hashlib.sha256(schema_repr.encode()).hexdigest()[:16]
+
+  def _infer_with_cache(
+      self,
+      prompts: list[str],
+      **kwargs,
+  ) -> list[list[types.ScoredOutput]]:
+    """Perform inference with optional caching.
+
+    Args:
+        prompts: List of prompts to process.
+        **kwargs: Additional arguments for inference.
+
+    Returns:
+        List of lists of ScoredOutput objects.
+    """
+    if not self._cache:
+      # No cache configured, just call infer directly
+      outputs = self._language_model.infer(batch_prompts=prompts, **kwargs)
+      if not isinstance(outputs, list):
+        outputs = list(outputs)
+      return outputs
+
+    model_id = self._get_model_id()
+    temperature = kwargs.get('temperature', 0.0)
+    schema_hash = self._get_schema_hash()
+
+    results: list[list[types.ScoredOutput]] = []
+    prompts_to_infer: list[tuple[int, str]] = []  # (index, prompt)
+
+    # Check cache for each prompt
+    for i, prompt in enumerate(prompts):
+      cache_key = cache_lib.generate_cache_key(
+          prompt=prompt,
+          model_id=model_id,
+          temperature=temperature,
+          schema_hash=schema_hash,
+      )
+      cached_value = self._cache.get(cache_key)
+
+      if cached_value is not None:
+        # Cache hit
+        logging.debug("Cache hit for prompt %d (key: %s...)", i, cache_key[:8])
+        results.append([types.ScoredOutput(score=1.0, output=cached_value)])
+      else:
+        # Cache miss, need to call inference
+        results.append([])  # Placeholder
+        prompts_to_infer.append((i, prompt))
+
+    if not prompts_to_infer:
+      # All prompts were cached
+      logging.debug("All %d prompts served from cache", len(prompts))
+      return results
+
+    # Process uncached prompts
+    uncached_prompts = [p for _, p in prompts_to_infer]
+    logging.debug(
+        "Cache miss for %d prompts, calling inference",
+        len(uncached_prompts)
+    )
+
+    outputs = self._language_model.infer(
+        batch_prompts=uncached_prompts, **kwargs
+    )
+    if not isinstance(outputs, list):
+      outputs = list(outputs)
+
+    # Store results in cache and update results list
+    for (original_idx, prompt), output in zip(prompts_to_infer, outputs):
+      if not isinstance(output, list):
+        output = list(output)
+
+      # Store in cache
+      if output:
+        cache_key = cache_lib.generate_cache_key(
+            prompt=prompt,
+            model_id=model_id,
+            temperature=temperature,
+            schema_hash=schema_hash,
+        )
+        self._cache.set(cache_key, output[0].output)
+        logging.debug(
+            "Cached response for prompt %d (key: %s...)",
+            original_idx,
+            cache_key[:8]
+        )
+
+      results[original_idx] = output
+
+    return results
 
   def annotate_documents(
       self,
@@ -361,9 +479,7 @@ class Annotator:
           except AttributeError:
             pass
 
-        outputs = self._language_model.infer(batch_prompts=prompts, **kwargs)
-        if not isinstance(outputs, list):
-          outputs = list(outputs)
+        outputs = self._infer_with_cache(prompts, **kwargs)
 
         for text_chunk, scored_outputs in zip(batch, outputs):
           if not isinstance(scored_outputs, list):

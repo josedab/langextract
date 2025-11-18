@@ -33,6 +33,7 @@ __all__ = [
     "visualize",
     # Submodules exposed lazily on attribute access for ergonomics:
     "annotation",
+    "cache",
     "data",
     "providers",
     "schema",
@@ -63,6 +64,7 @@ def visualize(*args: Any, **kwargs: Any):
 # PEP 562 lazy loading
 _LAZY_MODULES = {
     "annotation": "langextract.annotation",
+    "cache": "langextract.cache",
     "chunking": "langextract.chunking",
     "data": "langextract.data",
     "data_lib": "langextract.data_lib",

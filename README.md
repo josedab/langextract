@@ -158,6 +158,47 @@ Save costs on large-scale tasks by enabling Vertex AI Batch API: `language_model
 
 See an example of the Vertex AI Batch API usage in [this example](docs/examples/batch_api_example.md).
 
+### Response Caching
+
+Reduce API costs and latency by caching LLM responses. This is especially useful during development, testing, and when processing the same documents multiple times.
+
+```python
+import langextract as lx
+from langextract.cache import DiskCache, InMemoryCache
+
+# Use DiskCache for persistence across runs
+cache = DiskCache(".langextract_cache")
+
+# First extraction hits the API
+result1 = lx.extract(
+    text="Patient Jane Doe received 10mg of Lisinopril daily.",
+    prompt_description=prompt,
+    examples=examples,
+    cache=cache  # Enable caching
+)
+
+# Second extraction with same inputs uses cached response (instant, no API cost)
+result2 = lx.extract(
+    text="Patient Jane Doe received 10mg of Lisinopril daily.",
+    prompt_description=prompt,
+    examples=examples,
+    cache=cache
+)
+
+# Use InMemoryCache for testing (no disk I/O)
+test_cache = InMemoryCache()
+result = lx.extract(..., cache=test_cache)
+
+# Clear cached responses when needed
+cache.clear()
+```
+
+**Cache Types:**
+- `DiskCache(cache_dir)`: Persists responses to disk; survives restarts
+- `InMemoryCache(max_size)`: Fast in-memory cache; lost on restart
+
+Caching is opt-in and has no effect on extraction quality. Cache keys are based on prompt, model_id, temperature, and schema constraints.
+
 ## Installation
 
 ### From PyPI
