@@ -21,6 +21,8 @@ import typing
 from typing import cast
 import warnings
 
+import time
+
 from langextract import annotation
 from langextract import factory
 from langextract import io
@@ -54,6 +56,7 @@ def extract(
     extraction_passes: int = 1,
     config: typing.Any = None,
     model: typing.Any = None,
+    observability: typing.Any = None,
     *,
     fetch_urls: bool = True,
     prompt_validation_level: pv.PromptValidationLevel = pv.PromptValidationLevel.WARNING,
@@ -141,6 +144,10 @@ def extract(
         and config are provided, model takes precedence.
       model: Pre-configured language model to use for extraction. Takes
         precedence over all other parameters including config.
+      observability: ObservabilityConfig for structured logging, metrics, and
+        tracing. When provided, configures and instruments the extraction with
+        comprehensive observability features. Requires the 'observability' extra
+        to be installed: pip install langextract[observability]
       fetch_urls: Whether to automatically download content when the input is a
         URL string. When True (default), strings starting with http:// or
         https:// are fetched. When False, all strings are treated as literal
@@ -186,6 +193,25 @@ def extract(
     from langextract.core import debug_utils
 
     debug_utils.configure_debug_logging()
+
+  # Configure observability if provided
+  obs_logger = None
+  obs_metrics = None
+  obs_tracer = None
+  if observability:
+    # pylint: disable=import-outside-toplevel
+    from langextract.observability import (
+        MetricsRecorder,
+        TracingSpan,
+        configure_observability,
+        get_logger,
+        get_tracer,
+    )
+
+    configure_observability(observability)
+    obs_logger = get_logger(__name__)
+    obs_metrics = MetricsRecorder(model_id)
+    obs_tracer = get_tracer()
 
   if format_type is None:
     format_type = data.FormatType.JSON
@@ -321,31 +347,110 @@ def extract(
       format_handler=format_handler,
   )
 
-  if isinstance(text_or_documents, str):
-    result = annotator.annotate_text(
-        text=text_or_documents,
-        resolver=res,
-        max_char_buffer=max_char_buffer,
-        batch_length=batch_length,
-        additional_context=additional_context,
-        debug=debug,
+  # Start extraction with observability
+  start_time = time.time()
+
+  if obs_logger:
+    obs_logger.info(
+        "extraction_started",
+        model_id=model_id,
+        is_single_document=isinstance(text_or_documents, str),
         extraction_passes=extraction_passes,
-        show_progress=show_progress,
-        max_workers=max_workers,
-        **alignment_kwargs,
-    )
-    return result
-  else:
-    documents = cast(Iterable[data.Document], text_or_documents)
-    result = annotator.annotate_documents(
-        documents=documents,
-        resolver=res,
         max_char_buffer=max_char_buffer,
-        batch_length=batch_length,
-        debug=debug,
-        extraction_passes=extraction_passes,
-        show_progress=show_progress,
-        max_workers=max_workers,
-        **alignment_kwargs,
     )
-    return list(result)
+
+  if obs_metrics:
+    obs_metrics.record_extraction_start()
+
+  try:
+    if isinstance(text_or_documents, str):
+      result = annotator.annotate_text(
+          text=text_or_documents,
+          resolver=res,
+          max_char_buffer=max_char_buffer,
+          batch_length=batch_length,
+          additional_context=additional_context,
+          debug=debug,
+          extraction_passes=extraction_passes,
+          show_progress=show_progress,
+          max_workers=max_workers,
+          **alignment_kwargs,
+      )
+
+      duration = time.time() - start_time
+      extraction_count = len(result.extractions) if result else 0
+
+      if obs_logger:
+        obs_logger.info(
+            "extraction_completed",
+            duration_ms=duration * 1000,
+            extraction_count=extraction_count,
+            status="success",
+        )
+
+      if obs_metrics:
+        obs_metrics.record_extraction(
+            status="success",
+            duration=duration,
+        )
+
+      return result
+    else:
+      documents = cast(Iterable[data.Document], text_or_documents)
+      result = annotator.annotate_documents(
+          documents=documents,
+          resolver=res,
+          max_char_buffer=max_char_buffer,
+          batch_length=batch_length,
+          debug=debug,
+          extraction_passes=extraction_passes,
+          show_progress=show_progress,
+          max_workers=max_workers,
+          **alignment_kwargs,
+      )
+      result_list = list(result)
+
+      duration = time.time() - start_time
+      total_extractions = sum(
+          len(doc.extractions) for doc in result_list if doc
+      )
+
+      if obs_logger:
+        obs_logger.info(
+            "extraction_completed",
+            duration_ms=duration * 1000,
+            document_count=len(result_list),
+            extraction_count=total_extractions,
+            status="success",
+        )
+
+      if obs_metrics:
+        obs_metrics.record_extraction(
+            status="success",
+            duration=duration,
+        )
+
+      return result_list
+
+  except Exception as e:
+    duration = time.time() - start_time
+
+    if obs_logger:
+      obs_logger.error(
+          "extraction_failed",
+          duration_ms=duration * 1000,
+          error=str(e),
+          error_type=type(e).__name__,
+      )
+
+    if obs_metrics:
+      obs_metrics.record_extraction(
+          status="error",
+          duration=duration,
+      )
+
+    raise
+
+  finally:
+    if obs_metrics:
+      obs_metrics.record_extraction_end()
