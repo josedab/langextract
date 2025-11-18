@@ -38,6 +38,7 @@ from langextract import prompting
 from langextract import resolver as resolver_lib
 from langextract.core import base_model
 from langextract.core import data
+from langextract.core import events
 from langextract.core import exceptions
 from langextract.core import format_handler as fh
 
@@ -579,3 +580,142 @@ class Annotator:
         extractions=annotations[0].extractions,
         text=annotations[0].text,
     )
+
+  def annotate_documents_stream(
+      self,
+      documents: Iterable[data.Document],
+      resolver: resolver_lib.AbstractResolver | None = None,
+      max_char_buffer: int = 200,
+      **kwargs,
+  ) -> Iterator[events.ExtractionEvent]:
+    """Stream extraction events as documents are processed.
+
+    This method provides real-time feedback during extraction, emitting events
+    for start, chunk completion, progress, and completion. This is useful for
+    interactive applications that need to display progress or process results
+    as they arrive.
+
+    Args:
+      documents: Documents to annotate.
+      resolver: Resolver to use for extracting information from text.
+      max_char_buffer: Max number of characters that we can run inference on.
+      **kwargs: Additional arguments passed to LanguageModel.infer and Resolver.
+
+    Yields:
+      ExtractionEvent objects in the following order:
+        - StartEvent: When processing begins for a document
+        - ChunkCompleteEvent: After each chunk is processed
+        - ProgressEvent: After each chunk with completion percentage
+        - CompleteEvent: When a document is fully processed
+        - ErrorEvent: If an error occurs during processing
+    """
+    if resolver is None:
+      resolver = resolver_lib.Resolver(format_type=data.FormatType.YAML)
+
+    for document in documents:
+      # Pre-compute chunks to know total count
+      chunks = list(
+          chunking.ChunkIterator(
+              text=document.tokenized_text,
+              max_char_buffer=max_char_buffer,
+              document=document,
+          )
+      )
+      total_chunks = len(chunks)
+      document_id = document.document_id
+
+      yield events.StartEvent(
+          timestamp=time.time(),
+          total_chunks=total_chunks,
+          document_id=document_id,
+      )
+
+      all_extractions: list[data.Extraction] = []
+
+      for i, chunk in enumerate(chunks):
+        try:
+          prompt = self._prompt_generator.render(
+              question=chunk.chunk_text,
+              additional_context=chunk.additional_context,
+          )
+
+          outputs = self._language_model.infer(batch_prompts=[prompt], **kwargs)
+          if not isinstance(outputs, list):
+            outputs = list(outputs)
+
+          if not outputs or not outputs[0]:
+            yield events.ErrorEvent(
+                timestamp=time.time(),
+                error="No scored outputs from language model.",
+                chunk_index=i,
+            )
+            continue
+
+          scored_outputs = outputs[0]
+          if not isinstance(scored_outputs, list):
+            scored_outputs = list(scored_outputs)
+
+          if not scored_outputs:
+            yield events.ErrorEvent(
+                timestamp=time.time(),
+                error="Empty scored outputs from language model.",
+                chunk_index=i,
+            )
+            continue
+
+          resolved_extractions = resolver.resolve(
+              scored_outputs[0].output, **kwargs
+          )
+
+          token_offset = (
+              chunk.token_interval.start_index if chunk.token_interval else 0
+          )
+          char_offset = (
+              chunk.char_interval.start_pos if chunk.char_interval else 0
+          )
+
+          aligned_extractions = list(
+              resolver.align(
+                  resolved_extractions,
+                  chunk.chunk_text,
+                  token_offset,
+                  char_offset,
+                  **kwargs,
+              )
+          )
+
+          all_extractions.extend(aligned_extractions)
+
+          yield events.ChunkCompleteEvent(
+              timestamp=time.time(),
+              chunk_index=i,
+              total_chunks=total_chunks,
+              extractions=aligned_extractions,
+              document_id=document_id,
+          )
+
+          yield events.ProgressEvent(
+              timestamp=time.time(),
+              completed=i + 1,
+              total=total_chunks,
+              percent=(i + 1) / total_chunks * 100,
+          )
+
+        except Exception as e:  # pylint: disable=broad-except
+          yield events.ErrorEvent(
+              timestamp=time.time(),
+              error=str(e),
+              chunk_index=i,
+          )
+
+      # Emit completion event
+      annotated_doc = data.AnnotatedDocument(
+          document_id=document_id,
+          extractions=all_extractions,
+          text=document.text,
+      )
+
+      yield events.CompleteEvent(
+          timestamp=time.time(),
+          document=annotated_doc,
+      )

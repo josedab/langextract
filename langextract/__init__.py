@@ -25,12 +25,24 @@ import sys
 from typing import Any, Dict
 
 from langextract import visualization
+from langextract.core import events
 from langextract.extraction import extract as extract_func
+from langextract.extraction import extract_stream as extract_stream_func
+from langextract.extraction import extract_stream_async as extract_stream_async_func
 
 __all__ = [
     # Public convenience functions (thin wrappers)
     "extract",
+    "extract_stream",
+    "extract_stream_async",
     "visualize",
+    # Event types for streaming
+    "ExtractionEvent",
+    "StartEvent",
+    "ChunkCompleteEvent",
+    "ProgressEvent",
+    "CompleteEvent",
+    "ErrorEvent",
     # Submodules exposed lazily on attribute access for ergonomics:
     "annotation",
     "data",
@@ -45,6 +57,7 @@ __all__ = [
     "exceptions",
     "core",
     "plugins",
+    "events",
 ]
 
 _CACHE: Dict[str, Any] = {}
@@ -55,9 +68,34 @@ def extract(*args: Any, **kwargs: Any):
   return extract_func(*args, **kwargs)
 
 
+def extract_stream(*args: Any, **kwargs: Any):
+  """Top-level API: lx.extract_stream(...).
+
+  Stream extraction results as they complete, yielding ExtractionEvent objects.
+  """
+  return extract_stream_func(*args, **kwargs)
+
+
+def extract_stream_async(*args: Any, **kwargs: Any):
+  """Top-level API: lx.extract_stream_async(...).
+
+  Async streaming extraction for use with asyncio.
+  """
+  return extract_stream_async_func(*args, **kwargs)
+
+
 def visualize(*args: Any, **kwargs: Any):
   """Top-level API: lx.visualize(...)."""
   return visualization.visualize(*args, **kwargs)
+
+
+# Export event types for convenient access
+ExtractionEvent = events.ExtractionEvent
+StartEvent = events.StartEvent
+ChunkCompleteEvent = events.ChunkCompleteEvent
+ProgressEvent = events.ProgressEvent
+CompleteEvent = events.CompleteEvent
+ErrorEvent = events.ErrorEvent
 
 
 # PEP 562 lazy loading
@@ -67,6 +105,7 @@ _LAZY_MODULES = {
     "data": "langextract.data",
     "data_lib": "langextract.data_lib",
     "debug_utils": "langextract.core.debug_utils",
+    "events": "langextract.core.events",
     "exceptions": "langextract.exceptions",
     "factory": "langextract.factory",
     "inference": "langextract.inference",

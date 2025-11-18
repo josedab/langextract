@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import asyncio
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 import typing
 from typing import cast
 import warnings
@@ -29,6 +30,7 @@ from langextract import prompting
 from langextract import resolver
 from langextract.core import base_model
 from langextract.core import data
+from langextract.core import events
 from langextract.core import format_handler as fh
 
 
@@ -349,3 +351,299 @@ def extract(
         **alignment_kwargs,
     )
     return list(result)
+
+
+def extract_stream(
+    text_or_documents: str | data.Document | Sequence[data.Document],
+    prompt_description: str | None = None,
+    examples: Sequence[typing.Any] | None = None,
+    model_id: str = "gemini-2.5-flash",
+    api_key: str | None = None,
+    format_type: typing.Any = None,
+    max_char_buffer: int = 1000,
+    temperature: float | None = None,
+    fence_output: bool | None = None,
+    use_schema_constraints: bool = True,
+    max_workers: int = 10,
+    additional_context: str | None = None,
+    resolver_params: dict | None = None,
+    language_model_params: dict | None = None,
+    model_url: str | None = None,
+    config: typing.Any = None,
+    model: typing.Any = None,
+    *,
+    fetch_urls: bool = True,
+    prompt_validation_level: pv.PromptValidationLevel = pv.PromptValidationLevel.WARNING,
+    prompt_validation_strict: bool = False,
+) -> Iterator[events.ExtractionEvent]:
+  """Stream extraction results as they complete.
+
+  This function provides real-time feedback during extraction, yielding events
+  as each chunk completes processing. This is useful for interactive
+  applications that need to display progress or process results as they arrive.
+
+  Args:
+      text_or_documents: The source text to extract information from, a URL to
+        download text from (starting with http:// or https:// when fetch_urls
+        is True), or a Document/sequence of Documents.
+      prompt_description: Instructions for what to extract from the text.
+      examples: List of ExampleData objects to guide the extraction.
+      model_id: The model ID to use for extraction (e.g., 'gemini-2.5-flash').
+      api_key: API key for Gemini or other LLM services.
+      format_type: The format type for the output (JSON or YAML).
+      max_char_buffer: Max number of characters for inference.
+      temperature: The sampling temperature for generation.
+      fence_output: Whether to expect/generate fenced output.
+      use_schema_constraints: Whether to generate schema constraints for models.
+      max_workers: Maximum parallel workers for concurrent processing.
+      additional_context: Additional context to be added to the prompt.
+      resolver_params: Parameters for the resolver.
+      language_model_params: Additional parameters for the language model.
+      model_url: Endpoint URL for self-hosted or on-prem models.
+      config: Model configuration to use for extraction.
+      model: Pre-configured language model to use for extraction.
+      fetch_urls: Whether to automatically download content when the input is a
+        URL string.
+      prompt_validation_level: Controls pre-flight alignment checks on few-shot
+        examples.
+      prompt_validation_strict: When True and prompt_validation_level is ERROR,
+        raises on non-exact matches.
+
+  Yields:
+      ExtractionEvent objects including:
+        - StartEvent: When processing begins for a document
+        - ChunkCompleteEvent: After each chunk is processed
+        - ProgressEvent: After each chunk with completion percentage
+        - CompleteEvent: When a document is fully processed
+        - ErrorEvent: If an error occurs during processing
+
+  Raises:
+      ValueError: If examples is None or empty.
+      ValueError: If no API key is provided or found in environment variables.
+  """
+  if not examples:
+    raise ValueError(
+        "Examples are required for reliable extraction. Please provide at least"
+        " one ExampleData object with sample extractions."
+    )
+
+  if prompt_validation_level is not pv.PromptValidationLevel.OFF:
+    report = pv.validate_prompt_alignment(
+        examples=examples,
+        aligner=resolver.WordAligner(),
+        policy=pv.AlignmentPolicy(),
+    )
+    pv.handle_alignment_report(
+        report,
+        level=prompt_validation_level,
+        strict_non_exact=prompt_validation_strict,
+    )
+
+  if format_type is None:
+    format_type = data.FormatType.JSON
+
+  if (
+      fetch_urls
+      and isinstance(text_or_documents, str)
+      and io.is_url(text_or_documents)
+  ):
+    text_or_documents = io.download_text_from_url(text_or_documents)
+
+  prompt_template = prompting.PromptTemplateStructured(
+      description=prompt_description
+  )
+  prompt_template.examples.extend(examples)
+
+  language_model: base_model.BaseLanguageModel | None = None
+
+  if model:
+    language_model = model
+    if fence_output is not None:
+      language_model.set_fence_output(fence_output)
+  elif config:
+    language_model = factory.create_model(
+        config=config,
+        examples=prompt_template.examples if use_schema_constraints else None,
+        use_schema_constraints=use_schema_constraints,
+        fence_output=fence_output,
+    )
+  else:
+    base_lm_kwargs: dict[str, typing.Any] = {
+        "api_key": api_key,
+        "format_type": format_type,
+        "temperature": temperature,
+        "model_url": model_url,
+        "base_url": model_url,
+        "max_workers": max_workers,
+    }
+
+    base_lm_kwargs.update(language_model_params or {})
+    filtered_kwargs = {k: v for k, v in base_lm_kwargs.items() if v is not None}
+
+    config = factory.ModelConfig(
+        model_id=model_id, provider_kwargs=filtered_kwargs
+    )
+
+    language_model = factory.create_model(
+        config=config,
+        examples=prompt_template.examples if use_schema_constraints else None,
+        use_schema_constraints=use_schema_constraints,
+        fence_output=fence_output,
+    )
+
+  format_handler, remaining_params = fh.FormatHandler.from_resolver_params(
+      resolver_params=resolver_params,
+      base_format_type=format_type,
+      base_use_fences=language_model.requires_fence_output,
+      base_attribute_suffix=data.ATTRIBUTE_SUFFIX,
+      base_use_wrapper=True,
+      base_wrapper_key=data.EXTRACTIONS_KEY,
+  )
+
+  if language_model.schema is not None:
+    language_model.schema.validate_format(format_handler)
+
+  # Pull alignment settings from normalized params
+  alignment_kwargs = {}
+  for key in resolver.ALIGNMENT_PARAM_KEYS:
+    val = remaining_params.pop(key, None)
+    if val is not None:
+      alignment_kwargs[key] = val
+
+  effective_params = {"format_handler": format_handler, **remaining_params}
+
+  try:
+    res = resolver.Resolver(**effective_params)
+  except TypeError as e:
+    msg = str(e)
+    if (
+        "unexpected keyword argument" in msg
+        or "got an unexpected keyword argument" in msg
+    ):
+      raise TypeError(
+          f"Unknown key in resolver_params; check spelling: {e}"
+      ) from e
+    raise
+
+  annotator = annotation.Annotator(
+      language_model=language_model,
+      prompt_template=prompt_template,
+      format_handler=format_handler,
+  )
+
+  # Convert input to documents
+  if isinstance(text_or_documents, str):
+    documents = [
+        data.Document(
+            text=text_or_documents,
+            document_id=None,
+            additional_context=additional_context,
+        )
+    ]
+  elif isinstance(text_or_documents, data.Document):
+    documents = [text_or_documents]
+  else:
+    documents = list(text_or_documents)
+
+  yield from annotator.annotate_documents_stream(
+      documents=documents,
+      resolver=res,
+      max_char_buffer=max_char_buffer,
+      max_workers=max_workers,
+      **alignment_kwargs,
+  )
+
+
+async def extract_stream_async(
+    text_or_documents: str | data.Document | Sequence[data.Document],
+    prompt_description: str | None = None,
+    examples: Sequence[typing.Any] | None = None,
+    model_id: str = "gemini-2.5-flash",
+    api_key: str | None = None,
+    format_type: typing.Any = None,
+    max_char_buffer: int = 1000,
+    temperature: float | None = None,
+    fence_output: bool | None = None,
+    use_schema_constraints: bool = True,
+    max_workers: int = 10,
+    additional_context: str | None = None,
+    resolver_params: dict | None = None,
+    language_model_params: dict | None = None,
+    model_url: str | None = None,
+    config: typing.Any = None,
+    model: typing.Any = None,
+    *,
+    fetch_urls: bool = True,
+    prompt_validation_level: pv.PromptValidationLevel = pv.PromptValidationLevel.WARNING,
+    prompt_validation_strict: bool = False,
+) -> AsyncIterator[events.ExtractionEvent]:
+  """Async streaming extraction for use with asyncio.
+
+  This function provides the same functionality as extract_stream but as an
+  async generator, suitable for use in async applications like FastAPI.
+
+  Args:
+      text_or_documents: The source text to extract information from.
+      prompt_description: Instructions for what to extract from the text.
+      examples: List of ExampleData objects to guide the extraction.
+      model_id: The model ID to use for extraction.
+      api_key: API key for the LLM service.
+      format_type: The format type for the output (JSON or YAML).
+      max_char_buffer: Max number of characters for inference.
+      temperature: The sampling temperature for generation.
+      fence_output: Whether to expect/generate fenced output.
+      use_schema_constraints: Whether to generate schema constraints for models.
+      max_workers: Maximum parallel workers for concurrent processing.
+      additional_context: Additional context to be added to the prompt.
+      resolver_params: Parameters for the resolver.
+      language_model_params: Additional parameters for the language model.
+      model_url: Endpoint URL for self-hosted or on-prem models.
+      config: Model configuration to use for extraction.
+      model: Pre-configured language model to use for extraction.
+      fetch_urls: Whether to automatically download content when input is a URL.
+      prompt_validation_level: Controls pre-flight alignment checks.
+      prompt_validation_strict: Whether to raise on non-exact matches.
+
+  Yields:
+      ExtractionEvent objects including StartEvent, ChunkCompleteEvent,
+      ProgressEvent, CompleteEvent, and ErrorEvent.
+
+  Raises:
+      ValueError: If examples is None or empty.
+  """
+  # Run the synchronous stream in a thread pool to avoid blocking
+  loop = asyncio.get_event_loop()
+
+  # Create an iterator from the synchronous function
+  stream = extract_stream(
+      text_or_documents=text_or_documents,
+      prompt_description=prompt_description,
+      examples=examples,
+      model_id=model_id,
+      api_key=api_key,
+      format_type=format_type,
+      max_char_buffer=max_char_buffer,
+      temperature=temperature,
+      fence_output=fence_output,
+      use_schema_constraints=use_schema_constraints,
+      max_workers=max_workers,
+      additional_context=additional_context,
+      resolver_params=resolver_params,
+      language_model_params=language_model_params,
+      model_url=model_url,
+      config=config,
+      model=model,
+      fetch_urls=fetch_urls,
+      prompt_validation_level=prompt_validation_level,
+      prompt_validation_strict=prompt_validation_strict,
+  )
+
+  # Yield events asynchronously by running next() in executor
+  try:
+    while True:
+      event = await loop.run_in_executor(None, next, stream, None)
+      if event is None:
+        break
+      yield event
+  except StopIteration:
+    pass
