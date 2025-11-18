@@ -28,6 +28,7 @@ from langextract.core import schema
 from langextract.core import types as core_types
 from langextract.providers import patterns
 from langextract.providers import router
+from langextract.providers import schemas
 
 
 @router.register(
@@ -49,10 +50,27 @@ class OpenAILanguageModel(base_model.BaseLanguageModel):
   _extra_kwargs: dict[str, Any] = dataclasses.field(
       default_factory=dict, repr=False, compare=False
   )
+  openai_schema: schemas.openai.OpenAISchema | None = dataclasses.field(
+      default=None, repr=False, compare=False
+  )
+
+  @classmethod
+  def get_schema_class(cls) -> type[schema.BaseSchema] | None:
+    """Return the OpenAI schema class for structured output support."""
+    return schemas.openai.OpenAISchema
+
+  def apply_schema(self, schema_instance: schema.BaseSchema | None) -> None:
+    """Apply a schema instance to this provider."""
+    super().apply_schema(schema_instance)
+    if isinstance(schema_instance, schemas.openai.OpenAISchema):
+      self.openai_schema = schema_instance
 
   @property
   def requires_fence_output(self) -> bool:
     """OpenAI JSON mode returns raw JSON without fences."""
+    # Schema constraints produce raw JSON output
+    if self.openai_schema:
+      return False
     if self.format_type == data.FormatType.JSON:
       return False
     return super().requires_fence_output
@@ -161,7 +179,12 @@ class OpenAILanguageModel(base_model.BaseLanguageModel):
       if temp is not None:
         api_params['temperature'] = temp
 
-      if self.format_type == data.FormatType.JSON:
+      # Apply schema response_format if schema is configured
+      if self.openai_schema:
+        schema_config = self.openai_schema.to_provider_config()
+        if 'response_format' in schema_config:
+          api_params['response_format'] = schema_config['response_format']
+      elif self.format_type == data.FormatType.JSON:
         api_params.setdefault('response_format', {'type': 'json_object'})
 
       if (v := normalized_config.get('max_output_tokens')) is not None:

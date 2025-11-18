@@ -281,6 +281,264 @@ class GeminiSchemaTest(parameterized.TestCase):
     self.assertTrue(gemini_schema.requires_raw_output)
 
 
+class OpenAISchemaTest(parameterized.TestCase):
+  """Tests for OpenAISchema implementation."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty_extractions",
+          examples_data=[],
+          expected_schema={
+              "type": "object",
+              "properties": {
+                  data.EXTRACTIONS_KEY: {
+                      "type": "array",
+                      "items": {
+                          "type": "object",
+                          "properties": {},
+                          "required": [],
+                          "additionalProperties": False,
+                      },
+                  },
+              },
+              "required": [data.EXTRACTIONS_KEY],
+              "additionalProperties": False,
+          },
+      ),
+      dict(
+          testcase_name="single_extraction_no_attributes",
+          examples_data=[
+              data.ExampleData(
+                  text="Patient has diabetes.",
+                  extractions=[
+                      data.Extraction(
+                          extraction_text="diabetes",
+                          extraction_class="condition",
+                      )
+                  ],
+              )
+          ],
+          expected_schema={
+              "type": "object",
+              "properties": {
+                  data.EXTRACTIONS_KEY: {
+                      "type": "array",
+                      "items": {
+                          "type": "object",
+                          "properties": {
+                              "condition": {"type": "string"},
+                              "condition_attributes": {
+                                  "type": "object",
+                                  "properties": {
+                                      "_unused": {"type": "string"},
+                                  },
+                                  "required": ["_unused"],
+                                  "additionalProperties": False,
+                              },
+                          },
+                          "required": ["condition", "condition_attributes"],
+                          "additionalProperties": False,
+                      },
+                  },
+              },
+              "required": [data.EXTRACTIONS_KEY],
+              "additionalProperties": False,
+          },
+      ),
+      dict(
+          testcase_name="single_extraction_with_attributes",
+          examples_data=[
+              data.ExampleData(
+                  text="Patient has diabetes.",
+                  extractions=[
+                      data.Extraction(
+                          extraction_text="diabetes",
+                          extraction_class="condition",
+                          attributes={"chronicity": "chronic"},
+                      )
+                  ],
+              )
+          ],
+          expected_schema={
+              "type": "object",
+              "properties": {
+                  data.EXTRACTIONS_KEY: {
+                      "type": "array",
+                      "items": {
+                          "type": "object",
+                          "properties": {
+                              "condition": {"type": "string"},
+                              "condition_attributes": {
+                                  "type": "object",
+                                  "properties": {
+                                      "chronicity": {"type": "string"},
+                                  },
+                                  "required": ["chronicity"],
+                                  "additionalProperties": False,
+                              },
+                          },
+                          "required": ["condition", "condition_attributes"],
+                          "additionalProperties": False,
+                      },
+                  },
+              },
+              "required": [data.EXTRACTIONS_KEY],
+              "additionalProperties": False,
+          },
+      ),
+      dict(
+          testcase_name="list_attributes",
+          examples_data=[
+              data.ExampleData(
+                  text="Patient has symptoms.",
+                  extractions=[
+                      data.Extraction(
+                          extraction_text="symptoms",
+                          extraction_class="condition",
+                          attributes={"symptoms": ["fever", "cough"]},
+                      )
+                  ],
+              )
+          ],
+          expected_schema={
+              "type": "object",
+              "properties": {
+                  data.EXTRACTIONS_KEY: {
+                      "type": "array",
+                      "items": {
+                          "type": "object",
+                          "properties": {
+                              "condition": {"type": "string"},
+                              "condition_attributes": {
+                                  "type": "object",
+                                  "properties": {
+                                      "symptoms": {
+                                          "type": "array",
+                                          "items": {"type": "string"},
+                                      },
+                                  },
+                                  "required": ["symptoms"],
+                                  "additionalProperties": False,
+                              },
+                          },
+                          "required": ["condition", "condition_attributes"],
+                          "additionalProperties": False,
+                      },
+                  },
+              },
+              "required": [data.EXTRACTIONS_KEY],
+              "additionalProperties": False,
+          },
+      ),
+  )
+  def test_from_examples_constructs_expected_schema(
+      self, examples_data, expected_schema
+  ):
+    """Test that OpenAISchema correctly constructs schema from examples."""
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    actual_schema = openai_schema.schema_dict
+    self.assertEqual(actual_schema, expected_schema)
+
+  def test_to_provider_config_returns_json_schema_mode(self):
+    """Test that to_provider_config returns JSON Schema mode config."""
+    examples_data = [
+        data.ExampleData(
+            text="Test text",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test_class",
+                    extraction_text="test extraction",
+                )
+            ],
+        )
+    ]
+
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    provider_config = openai_schema.to_provider_config()
+
+    self.assertIn("response_format", provider_config)
+    response_format = provider_config["response_format"]
+
+    self.assertEqual(response_format["type"], "json_schema")
+    self.assertIn("json_schema", response_format)
+    self.assertEqual(response_format["json_schema"]["name"], "extraction_response")
+    self.assertEqual(
+        response_format["json_schema"]["schema"], openai_schema.schema_dict
+    )
+    self.assertTrue(response_format["json_schema"]["strict"])
+
+  def test_to_provider_config_legacy_mode(self):
+    """Test that to_provider_config returns JSON mode for legacy models."""
+    examples_data = [
+        data.ExampleData(
+            text="Test text",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test_class",
+                    extraction_text="test extraction",
+                )
+            ],
+        )
+    ]
+
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    # Simulate legacy mode
+    openai_schema._use_json_schema = False
+
+    provider_config = openai_schema.to_provider_config()
+
+    self.assertIn("response_format", provider_config)
+    self.assertEqual(provider_config["response_format"], {"type": "json_object"})
+
+  def test_requires_raw_output_returns_true(self):
+    """Test that OpenAISchema requires raw output."""
+    examples_data = [
+        data.ExampleData(
+            text="Test text",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test_class",
+                    extraction_text="test extraction",
+                )
+            ],
+        )
+    ]
+
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    self.assertTrue(openai_schema.requires_raw_output)
+
+  def test_sync_with_provider_kwargs_detects_legacy_model(self):
+    """Test that sync_with_provider_kwargs falls back for legacy GPT-4 models."""
+    examples_data = [
+        data.ExampleData(
+            text="Test text",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test_class",
+                    extraction_text="test extraction",
+                )
+            ],
+        )
+    ]
+
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    self.assertTrue(openai_schema._use_json_schema)
+
+    # Legacy GPT-4 models should fall back to JSON mode
+    openai_schema.sync_with_provider_kwargs({"model_id": "gpt-4"})
+    self.assertFalse(openai_schema._use_json_schema)
+
+    # GPT-4o should keep JSON Schema mode
+    openai_schema._use_json_schema = True
+    openai_schema.sync_with_provider_kwargs({"model_id": "gpt-4o"})
+    self.assertTrue(openai_schema._use_json_schema)
+
+    # GPT-4-turbo should keep JSON Schema mode
+    openai_schema._use_json_schema = True
+    openai_schema.sync_with_provider_kwargs({"model_id": "gpt-4-turbo"})
+    self.assertTrue(openai_schema._use_json_schema)
+
+
 class SchemaValidationTest(parameterized.TestCase):
   """Tests for schema format validation."""
 
@@ -367,6 +625,74 @@ class SchemaValidationTest(parameterized.TestCase):
       self.assertEmpty(
           w, "FormatModeSchema should not issue validation warnings"
       )
+
+  def _create_openai_test_schema(self):
+    """Helper to create a test OpenAI schema."""
+    examples = [
+        data.ExampleData(
+            text="Test",
+            extractions=[
+                data.Extraction(
+                    extraction_class="entity",
+                    extraction_text="test",
+                )
+            ],
+        )
+    ]
+    return schemas.openai.OpenAISchema.from_examples(examples)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="openai_warns_about_fences",
+          use_fences=True,
+          use_wrapper=True,
+          wrapper_key=data.EXTRACTIONS_KEY,
+          expected_warning="fence_output=True may cause parsing issues",
+      ),
+      dict(
+          testcase_name="openai_warns_about_wrong_wrapper_key",
+          use_fences=False,
+          use_wrapper=True,
+          wrapper_key="wrong_key",
+          expected_warning="response_format schema expects wrapper_key='extractions'",
+      ),
+      dict(
+          testcase_name="openai_no_warning_with_correct_settings",
+          use_fences=False,
+          use_wrapper=True,
+          wrapper_key=data.EXTRACTIONS_KEY,
+          expected_warning=None,
+      ),
+  )
+  def test_openai_validation(
+      self, use_fences, use_wrapper, wrapper_key, expected_warning
+  ):
+    """Test OpenAISchema validation with various settings."""
+    schema_obj = self._create_openai_test_schema()
+    format_handler = fh.FormatHandler(
+        format_type=data.FormatType.JSON,
+        use_fences=use_fences,
+        use_wrapper=use_wrapper,
+        wrapper_key=wrapper_key,
+    )
+
+    with warnings.catch_warnings(record=True) as w:
+      warnings.simplefilter("always")
+      schema_obj.validate_format(format_handler)
+
+      if expected_warning:
+        self.assertLen(
+            w,
+            1,
+            f"Expected exactly one warning containing '{expected_warning}'",
+        )
+        self.assertIn(
+            expected_warning,
+            str(w[0].message),
+            f"Warning message should contain '{expected_warning}'",
+        )
+      else:
+        self.assertEmpty(w, "No warnings should be issued for correct settings")
 
 
 if __name__ == "__main__":

@@ -50,13 +50,14 @@ class ProviderSchemaDiscoveryTest(absltest.TestCase):
         msg="OllamaLanguageModel should return FormatModeSchema class",
     )
 
-  def test_openai_returns_none(self):
-    """Test that OpenAILanguageModel returns None (no schema support yet)."""
+  def test_openai_returns_openai_schema(self):
+    """Test that OpenAILanguageModel returns OpenAISchema."""
     # OpenAI imports dependencies in __init__, not at module level
     schema_class = openai.OpenAILanguageModel.get_schema_class()
-    self.assertIsNone(
+    self.assertEqual(
         schema_class,
-        msg="OpenAILanguageModel should return None (no schema support)",
+        schemas.openai.OpenAISchema,
+        msg="OpenAILanguageModel should return OpenAISchema class",
     )
 
 
@@ -538,6 +539,171 @@ class GeminiSchemaProviderIntegrationTest(absltest.TestCase):
           "response_schema",
           call_kwargs["config"],
           msg="response_schema should be forwarded to genai API config",
+      )
+
+
+class OpenAISchemaProviderIntegrationTest(absltest.TestCase):
+  """Tests for OpenAISchema provider integration."""
+
+  def test_openai_schema_to_provider_config(self):
+    """Test that OpenAISchema.to_provider_config includes response_format."""
+    examples_data = [
+        data.ExampleData(
+            text="Patient has diabetes",
+            extractions=[
+                data.Extraction(
+                    extraction_class="condition",
+                    extraction_text="diabetes",
+                    attributes={"severity": "moderate"},
+                )
+            ],
+        )
+    ]
+
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    provider_config = openai_schema.to_provider_config()
+
+    self.assertIn(
+        "response_format",
+        provider_config,
+        msg="OpenAISchema config should contain response_format",
+    )
+    response_format = provider_config["response_format"]
+    self.assertEqual(
+        response_format["type"],
+        "json_schema",
+        msg="response_format type should be json_schema",
+    )
+    self.assertIn(
+        "json_schema",
+        response_format,
+        msg="response_format should contain json_schema",
+    )
+    self.assertEqual(
+        response_format["json_schema"]["name"],
+        "extraction_response",
+        msg="json_schema name should be extraction_response",
+    )
+
+  def test_openai_requires_raw_output(self):
+    """Test that OpenAISchema requires raw output."""
+    examples_data = []
+    openai_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+    self.assertTrue(
+        openai_schema.requires_raw_output,
+        msg="OpenAISchema should require raw output",
+    )
+
+  def test_openai_forwards_schema_to_api(self):
+    """Test that OpenAILanguageModel forwards schema config to OpenAI API."""
+
+    examples_data = [
+        data.ExampleData(
+            text="Test",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test",
+                    extraction_text="test text",
+                )
+            ],
+        )
+    ]
+    test_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+
+    with mock.patch("openai.OpenAI", autospec=True) as mock_client:
+      mock_completions = mock.Mock()
+      mock_client.return_value.chat.completions.create = mock_completions
+      mock_response = mock.Mock()
+      mock_response.choices = [
+          mock.Mock(message=mock.Mock(content='{"extractions": []}'))
+      ]
+      mock_completions.return_value = mock_response
+
+      model = openai.OpenAILanguageModel(
+          model_id="gpt-4o",
+          api_key="test_key",
+      )
+      model.apply_schema(test_schema)
+
+      list(model.infer(["Test prompt"]))
+
+      mock_completions.assert_called_once()
+      call_kwargs = mock_completions.call_args[1]
+      self.assertIn(
+          "response_format",
+          call_kwargs,
+          msg="OpenAI API should receive response_format parameter",
+      )
+      response_format = call_kwargs["response_format"]
+      self.assertEqual(
+          response_format["type"],
+          "json_schema",
+          msg="response_format type should be json_schema",
+      )
+      self.assertEqual(
+          response_format["json_schema"]["schema"],
+          test_schema.schema_dict,
+          msg="response_format should contain schema from OpenAISchema",
+      )
+
+  def test_openai_requires_fence_output_false_with_schema(self):
+    """Test that OpenAI requires_fence_output is False when schema is applied."""
+    examples_data = [
+        data.ExampleData(
+            text="Test",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test",
+                    extraction_text="test text",
+                )
+            ],
+        )
+    ]
+    test_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+
+    with mock.patch("openai.OpenAI", autospec=True):
+      model = openai.OpenAILanguageModel(
+          model_id="gpt-4o",
+          api_key="test_key",
+      )
+      model.apply_schema(test_schema)
+
+      self.assertFalse(
+          model.requires_fence_output,
+          msg="OpenAI should not require fence output with schema",
+      )
+
+  def test_openai_apply_schema_stores_instance(self):
+    """Test that apply_schema correctly stores the schema instance."""
+    examples_data = [
+        data.ExampleData(
+            text="Test",
+            extractions=[
+                data.Extraction(
+                    extraction_class="test",
+                    extraction_text="test text",
+                )
+            ],
+        )
+    ]
+    test_schema = schemas.openai.OpenAISchema.from_examples(examples_data)
+
+    with mock.patch("openai.OpenAI", autospec=True):
+      model = openai.OpenAILanguageModel(
+          model_id="gpt-4o",
+          api_key="test_key",
+      )
+      model.apply_schema(test_schema)
+
+      self.assertIs(
+          model.openai_schema,
+          test_schema,
+          msg="apply_schema should store the schema in openai_schema",
+      )
+      self.assertIs(
+          model._schema,
+          test_schema,
+          msg="apply_schema should also store in base _schema",
       )
 
 
